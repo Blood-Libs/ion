@@ -1,0 +1,604 @@
+/// Arbitrary-precision Ion 1.0 integers (`IonInt`) and exact arbitrary-precision decimals (`Decimal`).
+///
+/// `IonInt` keeps 64-bit signed values inline (`Small(i64)`) and promotes larger magnitudes
+/// transparently to `Big(std.bigint.BigInt)` while maintaining canonical representation.
+///
+/// `Decimal` preserves exact precision, scale, and negative zero (`-0d0`, `0d0`, `0.0`, `1.00`)
+/// as required by the Amazon Ion 1.0 data model.
+namespace ion
+
+// ---------------------------------------------------------------------------
+// IonInt: canonical i64 / BigInt representation
+// ---------------------------------------------------------------------------
+
+/// Arbitrary-precision signed integer for Ion 1.0 `int` values and `Decimal` coefficients.
+///
+/// Invariant: `.Big(b)` is only used when `b` does not fit in `i64`.
+pub enum IonInt {
+    Small(i64),
+    Big(std.bigint.BigInt),
+}
+
+/// Unsigned magnitude of an `i64` without trapping on `std.i64.MIN`.
+@inline
+pub fn i64_abs_u64(v: i64) -> u64 {
+    if v >= 0i64 {
+        v.to_u64()
+    } else if v == std.i64.MIN {
+        0x8000_0000_0000_0000u64
+    } else {
+        (0i64 - v).to_u64()
+    }
+}
+
+/// Zero integer (`0`).
+@inline
+pub fn IonInt.zero() -> IonInt {
+    .Small(0i64)
+}
+
+/// Construct an `IonInt` from a signed 64-bit integer.
+@inline
+pub fn IonInt.from_i64(v: i64) -> IonInt {
+    .Small(v)
+}
+
+/// Construct an `IonInt` from an unsigned 64-bit integer, promoting to `Big` above `i64::MAX`.
+@inline
+pub fn IonInt.from_u64(v: u64) -> IonInt {
+    if v <= 0x7FFF_FFFF_FFFF_FFFFu64 {
+        .Small(v.to_i64())
+    } else {
+        .Big(std.bigint.BigInt.from_u64(v))
+    }
+}
+
+/// Construct a canonical `IonInt` from a `std.bigint.BigInt`.
+pub fn IonInt.from_bigint(move b: std.bigint.BigInt) -> IonInt {
+    try {
+        let small: i64 = b.to_i64_checked()?
+        .Small(small)
+    } catch {
+        std.Overflow {} => .Big(move b),
+    }
+}
+
+/// Parse an `IonInt` from an ASCII digit string (with optional leading `'-'`) in base `radix` (2, 10, 16).
+pub fn IonInt.parse_radix(s: str, radix: u32) -> IonInt fails { Error } {
+    if s.is_empty() {
+        fail ion_err(.InvalidNumber, 0, "empty integer literal")
+    }
+    let b: std.bigint.BigInt = try {
+        std.bigint.BigInt.parse_radix(s, radix)?
+    } catch {
+        std.Malformed { at } => fail ion_err(.InvalidNumber, at, "invalid integer literal"),
+    }
+    IonInt.from_bigint(move b)
+}
+
+/// True iff `x == 0`.
+@inline
+pub fn IonInt.is_zero(x: IonInt) -> bool {
+    match x {
+        .Small(v) => v == 0i64,
+        .Big(b) => b.is_zero(),
+    }
+}
+
+/// True iff `x < 0`.
+@inline
+pub fn IonInt.is_negative(x: IonInt) -> bool {
+    match x {
+        .Small(v) => v < 0i64,
+        .Big(b) => b.is_neg(),
+    }
+}
+
+/// True iff `x > 0`.
+@inline
+pub fn IonInt.is_positive(x: IonInt) -> bool {
+    match x {
+        .Small(v) => v > 0i64,
+        .Big(b) => b.is_pos(),
+    }
+}
+
+/// Convert to `i64` if it fits.
+@inline
+pub fn IonInt.to_i64(x: IonInt) -> Option<i64> {
+    match x {
+        .Small(v) => .Some(v),
+        .Big(b) => try { .Some(b.to_i64_checked()?) } catch { std.Overflow {} => .None },
+    }
+}
+
+/// Convert to `u64` if non-negative and fits in `u64`.
+@inline
+pub fn IonInt.to_u64(x: IonInt) -> Option<u64> {
+    match x {
+        .Small(v) => if v >= 0i64 { .Some(v.to_u64()) } else { .None },
+        .Big(b) => try { .Some(b.to_u64_checked()?) } catch { std.Overflow {} => .None },
+    }
+}
+
+/// Convert to `std.bigint.BigInt`.
+pub fn IonInt.to_bigint(x: IonInt) -> std.bigint.BigInt {
+    match x {
+        .Small(v) => std.bigint.BigInt.from_i64(v),
+        .Big(b) => b.clone(),
+    }
+}
+
+/// Return `-x`.
+pub fn IonInt.neg(x: IonInt) -> IonInt {
+    match x {
+        .Small(v) => {
+            if v == std.i64.MIN {
+                .Big(std.bigint.BigInt.from_u64(0x8000_0000_0000_0000u64))
+            } else {
+                .Small(0i64 - v)
+            }
+        },
+        .Big(b) => IonInt.from_bigint(b.neg()),
+    }
+}
+
+/// Return `|x|` as a non-negative `IonInt`.
+pub fn IonInt.abs(x: IonInt) -> IonInt {
+    if x.is_negative() { x.neg() } else { x.clone() }
+}
+
+/// Append base-10 text of `x` to `out`.
+pub fn IonInt.push_text(x: IonInt, mut out: std.text.Builder) {
+    match x {
+        .Small(v) => out.push_i64(v),
+        .Big(b) => out.push_str(b.to_str()),
+    }
+}
+
+/// Base-10 text of `x`.
+pub fn IonInt.to_str(x: IonInt) -> str {
+    let out: std.text.Builder = std.text.Builder.new()
+    x.push_text(mut out)
+    out.finish()
+}
+
+/// Unsigned decimal digit string of `|x|` (no sign prefix; `"0"` for zero).
+pub fn IonInt.magnitude_digits(x: IonInt) -> str {
+    match x {
+        .Small(v) => {
+            let out: std.text.Builder = std.text.Builder.new()
+            out.push_u64(i64_abs_u64(v))
+            out.finish()
+        },
+        .Big(b) => b.abs().to_str(),
+    }
+}
+
+/// Minimal big-endian unsigned magnitude bytes of `|x|` (empty vector for zero).
+pub fn IonInt.magnitude_be_bytes(x: IonInt) -> Vec<u8> {
+    match x {
+        .Small(v) => {
+            let m: u64 = i64_abs_u64(v)
+            u64_minimal_be_bytes(m)
+        },
+        .Big(b) => {
+            if b.is_zero() {
+                return Vec.new<u8>()
+            }
+            let hex: str = b.abs().to_str_radix(16u32)
+            let n: u64 = hex.len()
+            let byte_len: u64 = (n + 1u64) / 2u64
+            let out: Vec<u8> = Vec.with_capacity<u8>(byte_len)
+            let i: u64 = 0u64
+            if (n & 1u64) == 1u64 {
+                let lo: u8 = std.enc.HEX_VALUES[hex.byte(0u64).to_u64()]
+                out.push(lo)
+                i = 1u64
+            }
+            while i < n {
+                let hi: u8 = std.enc.HEX_VALUES[hex.byte(i).to_u64()]
+                let lo: u8 = std.enc.HEX_VALUES[hex.byte(i + 1u64).to_u64()]
+                out.push((hi << 4u8) | lo)
+                i += 2u64
+            }
+            out
+        },
+    }
+}
+
+/// Minimal big-endian unsigned bytes of a `u64` (empty vector for 0).
+pub fn u64_minimal_be_bytes(m: u64) -> Vec<u8> {
+    if m == 0u64 {
+        return Vec.new<u8>()
+    }
+    let lz: u64 = std.u64.leading_zeros(m)
+    let n: u64 = (64u64 - lz + 7u64) / 8u64
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        out.push(((m >> (i * 8u64)) & 0xFFu64).to_u8())
+    }
+    out
+}
+
+/// Construct an `IonInt` from a sign flag and unsigned big-endian magnitude bytes (leading zeros allowed).
+pub fn IonInt.from_sign_and_be_bytes(negative: bool, bytes: [u8]) -> IonInt {
+    let start: u64 = 0u64
+    while start < bytes.len() && bytes[start] == 0u8 {
+        start += 1u64
+    }
+    let len: u64 = bytes.len() - start
+    if len == 0u64 {
+        return .Small(0i64)
+    }
+    if len <= 8u64 {
+        let mag: u64 = 0u64
+        for i in start..bytes.len() {
+            mag = (mag << 8u64) | bytes[i].to_u64()
+        }
+        if negative {
+            if mag < 0x8000_0000_0000_0000u64 {
+                return .Small(0i64 - mag.to_i64())
+            } else if mag == 0x8000_0000_0000_0000u64 {
+                return .Small(std.i64.MIN)
+            } else {
+                return .Big(std.bigint.BigInt.from_u64(mag).neg())
+            }
+        } else {
+            return IonInt.from_u64(mag)
+        }
+    }
+    // Multi-word magnitude: build hex string and parse via `std.bigint.BigInt.parse_radix` (SWAR).
+    let hex: std.text.Builder = std.text.Builder.with_capacity(len * 2u64 + (if negative { 1u64 } else { 0u64 }))
+    if negative {
+        hex.push_byte('-')
+    }
+    for i in start..bytes.len() {
+        hex.push_hex(bytes[i].to_u64(), 2u64, .Lower)
+    }
+    let hex_str: str = hex.finish()
+    let parsed: std.bigint.BigInt = try {
+        std.bigint.BigInt.parse_radix(hex_str, 16u32)?
+    } catch {
+        std.Malformed { .. } => std.bigint.BigInt.zero(),
+    }
+    IonInt.from_bigint(move parsed)
+}
+
+impl std.Eq for IonInt {
+    fn eq(a: Self, b: Self) -> bool {
+        match (a, b) {
+            (.Small(x), .Small(y)) => x == y,
+            (.Big(x), .Big(y)) => x == y,
+            _ => false,
+        }
+    }
+}
+
+impl std.Ord for IonInt {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        match (a, b) {
+            (.Small(x), .Small(y)) => x.cmp(y),
+            (.Big(x), .Big(y)) => x.cmp(y),
+            (.Small(x), .Big(y)) => std.bigint.BigInt.from_i64(x).cmp(y),
+            (.Big(x), .Small(y)) => x.cmp(std.bigint.BigInt.from_i64(y)),
+        }
+    }
+
+    fn unordered(_x: Self) -> bool {
+        false
+    }
+}
+
+impl std.Show for IonInt {
+    fn show(x: Self, mut s: str) {
+        s.push(x.to_str())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Decimal: exact coefficient * 10^exponent with distinct negative zero
+// ---------------------------------------------------------------------------
+
+/// Arbitrary-precision Amazon Ion 1.0 Decimal (`coefficient * 10^exponent`), preserving exact
+/// scale/precision and negative zero (`-0d0` != `0d0` != `0.0`).
+///
+/// Invariant: `negative_zero` is `true` only when `coefficient.is_zero()`.
+pub struct Decimal {
+    pub coefficient: IonInt,
+    pub exponent: i64,
+    pub negative_zero: bool,
+}
+
+/// Construct a positive/signed `Decimal` from an `IonInt` coefficient and base-10 exponent.
+/// Use `Decimal.negative_zero(exponent)` to construct `-0` with a given exponent.
+@inline
+pub fn Decimal.new(move coefficient: IonInt, exponent: i64) -> Decimal {
+    Decimal {
+        coefficient: move coefficient,
+        exponent,
+        negative_zero: false,
+    }
+}
+
+/// Construct a `Decimal` from an `i64` coefficient and `i64` exponent.
+@inline
+pub fn Decimal.from_i64(coefficient: i64, exponent: i64) -> Decimal {
+    Decimal {
+        coefficient: .Small(coefficient),
+        exponent,
+        negative_zero: false,
+    }
+}
+
+/// Construct positive zero `0d<exponent>` (e.g. `exponent = 0` -> `0d0`, `exponent = -1` -> `0.0`).
+@inline
+pub fn Decimal.zero(exponent: i64) -> Decimal {
+    Decimal {
+        coefficient: .Small(0i64),
+        exponent,
+        negative_zero: false,
+    }
+}
+
+/// Construct negative zero `-0d<exponent>` (e.g. `exponent = 0` -> `-0d0`, `exponent = -1` -> `-0.0`).
+@inline
+pub fn Decimal.negative_zero(exponent: i64) -> Decimal {
+    Decimal {
+        coefficient: .Small(0i64),
+        exponent,
+        negative_zero: true,
+    }
+}
+
+/// Construct a `Decimal` from a sign flag, non-negative magnitude `IonInt`, and exponent.
+pub fn Decimal.from_parts(negative: bool, move magnitude: IonInt, exponent: i64) -> Decimal {
+    if magnitude.is_zero() {
+        Decimal {
+            coefficient: .Small(0i64),
+            exponent,
+            negative_zero: negative,
+        }
+    } else {
+        let coeff: IonInt = if negative { magnitude.neg() } else { move magnitude }
+        Decimal {
+            coefficient: move coeff,
+            exponent,
+            negative_zero: false,
+        }
+    }
+}
+
+/// True iff this decimal's mathematical value is zero (regardless of sign or exponent).
+@inline
+pub fn Decimal.is_zero(d: Decimal) -> bool {
+    d.coefficient.is_zero()
+}
+
+/// True iff this decimal has a negative sign (including negative zero `-0d*`).
+@inline
+pub fn Decimal.is_negative(d: Decimal) -> bool {
+    d.negative_zero || d.coefficient.is_negative()
+}
+
+/// True iff this decimal is negative zero (`-0d*`).
+@inline
+pub fn Decimal.is_negative_zero(d: Decimal) -> bool {
+    d.negative_zero && d.coefficient.is_zero()
+}
+
+/// Strict Ion 1.0 data-model equivalence: same sign (including `-0`), same coefficient, same exponent.
+///
+/// For example: `0d0 != 0.0`, `0d0 != -0d0`, `1.0 != 1.00`.
+@inline
+pub fn Decimal.ion_eq(a: Decimal, b: Decimal) -> bool {
+    a.exponent == b.exponent && a.negative_zero == b.negative_zero && a.coefficient == b.coefficient
+}
+
+/// Compare two non-zero unsigned decimal magnitudes `|a| * 10^ea` vs `|b| * 10^eb`.
+priv fn cmp_nonzero_decimal_magnitudes(a: Decimal, b: Decimal) -> Ordering {
+    if a.exponent == b.exponent {
+        return a.coefficient.abs().cmp(b.coefficient.abs())
+    }
+    // Compare decimal orders of magnitude first to avoid materializing enormous powers of 10!
+    let da: str = a.coefficient.magnitude_digits()
+    let db: str = b.coefficient.magnitude_digits()
+    let la: u64 = da.len()
+    let lb: u64 = db.len()
+    // Normalized scientific exponent of `d` is `exp + (len - 1)`.
+    // Use `BigInt` for the sum so extreme `i64` exponents never overflow.
+    let oa: std.bigint.BigInt = std.bigint.BigInt.from_i64(a.exponent).add(std.bigint.BigInt.from_u64(la - 1u64))
+    let ob: std.bigint.BigInt = std.bigint.BigInt.from_i64(b.exponent).add(std.bigint.BigInt.from_u64(lb - 1u64))
+    let ord_cmp: Ordering = oa.cmp(ob)
+    if !(ord_cmp is .Equal) {
+        return ord_cmp
+    }
+    // Same order of magnitude: compare significant digits lexicographically, treating missing trailing digits as '0'!
+    let max_len: u64 = if la > lb { la } else { lb }
+    for i in 0u64..max_len {
+        let ca: u8 = if i < la { da.byte(i) } else { '0' }
+        let cb: u8 = if i < lb { db.byte(i) } else { '0' }
+        if ca != cb {
+            return if ca < cb { .Less } else { .Greater }
+        }
+    }
+    .Equal
+}
+
+/// Mathematical ordering of two `Decimal` values (ignores `-0` vs `+0` and trailing zeros).
+pub fn Decimal.numeric_cmp(a: Decimal, b: Decimal) -> Ordering {
+    let az: bool = a.is_zero()
+    let bz: bool = b.is_zero()
+    if az && bz {
+        return .Equal
+    }
+    let an: bool = a.is_negative()
+    let bn: bool = b.is_negative()
+    if an != bn {
+        return if an { .Less } else { .Greater }
+    }
+    if az {
+        // a is 0, b is non-zero with same sign flag (`bn == false`, so b > 0)
+        return .Less
+    }
+    if bz {
+        return .Greater
+    }
+    let mag: Ordering = cmp_nonzero_decimal_magnitudes(a, b)
+    if an {
+        match mag {
+            .Less => .Greater,
+            .Equal => .Equal,
+            .Greater => .Less,
+        }
+    } else {
+        mag
+    }
+}
+
+/// True iff `a` and `b` represent the same mathematical value (e.g. `1.0` and `1.00`, `-0.0` and `0d0`).
+@inline
+pub fn Decimal.numeric_eq(a: Decimal, b: Decimal) -> bool {
+    Decimal.numeric_cmp(a, b) is .Equal
+}
+
+/// Canonical Ion 1.0 total ordering consistent with `Decimal.ion_eq`.
+/// Orders by sign (negative < positive, with `-0` < `+0`), mathematical value, then fewer significant digits (larger exponent) first.
+pub fn Decimal.ion_cmp(a: Decimal, b: Decimal) -> Ordering {
+    let an: bool = a.is_negative()
+    let bn: bool = b.is_negative()
+    if an != bn {
+        return if an { .Less } else { .Greater }
+    }
+    let num: Ordering = Decimal.numeric_cmp(a, b)
+    if !(num is .Equal) {
+        return num
+    }
+    // Same mathematical value and same sign: higher exponent = fewer trailing zeros.
+    b.exponent.cmp(a.exponent)
+}
+
+/// Append canonical Ion 1.0 text formatting of `d` into `out`.
+///
+/// Always emits `.` or `d` so the output parses back as a `Decimal` with identical sign,
+/// coefficient, and exponent (never as an `Int`).
+pub fn Decimal.push_text(d: Decimal, mut out: std.text.Builder) {
+    let digits: str = d.coefficient.magnitude_digits()
+    let len: u64 = digits.len()
+    if d.is_negative() {
+        out.push_byte('-')
+    }
+    if d.exponent == 0i64 {
+        if len > 6u64 {
+            out.push_byte(digits.byte(0u64))
+            out.push_byte('.')
+            out.push_str_range(digits, 1u64, len - 1u64)
+            out.push_byte('d')
+            out.push_u64(len - 1u64)
+        } else {
+            out.push_str(digits)
+            out.push_byte('.')
+        }
+    } else if d.exponent > 0i64 {
+        out.push_str(digits)
+        out.push_byte('d')
+        out.push_i64(d.exponent)
+    } else {
+        // d.exponent < 0
+        let neg_exp: u64 = i64_abs_u64(d.exponent)
+        if len > neg_exp {
+            let dot_pos: u64 = len - neg_exp
+            out.push_str_range(digits, 0u64, dot_pos)
+            out.push_byte('.')
+            out.push_str_range(digits, dot_pos, neg_exp)
+        } else {
+            let leading_zeros: u64 = neg_exp - len
+            if leading_zeros < 6u64 {
+                out.push_str("0.")
+                for _ in 0u64..leading_zeros {
+                    out.push_byte('0')
+                }
+                out.push_str(digits)
+            } else if len == 1u64 {
+                out.push_str(digits)
+                out.push_byte('d')
+                out.push_i64(d.exponent)
+            } else {
+                // `d.exponent + (len - 1)`: since `len <= neg_exp`, `len - 1 < neg_exp`,
+                // so `d.exponent + (len - 1)` is in `(d.exponent, 0)` and cannot overflow `i64`.
+                let sci_exp: i64 = 0i64 - (neg_exp - (len - 1u64)).to_i64()
+                out.push_byte(digits.byte(0u64))
+                out.push_byte('.')
+                out.push_str_range(digits, 1u64, len - 1u64)
+                out.push_byte('d')
+                out.push_i64(sci_exp)
+            }
+        }
+    }
+}
+
+/// Format `d` as an Ion 1.0 decimal literal.
+pub fn Decimal.to_str(d: Decimal) -> str {
+    let out: std.text.Builder = std.text.Builder.new()
+    d.push_text(mut out)
+    out.finish()
+}
+
+/// Append RFC 8259 JSON numeric representation of `d` into `out` (never emits trailing `.` or `d`).
+pub fn Decimal.push_json(d: Decimal, mut out: std.text.Builder) {
+    let digits: str = d.coefficient.magnitude_digits()
+    let len: u64 = digits.len()
+    if d.is_negative() {
+        out.push_byte('-')
+    }
+    if d.exponent == 0i64 {
+        out.push_str(digits)
+    } else if d.exponent > 0i64 {
+        out.push_str(digits)
+        out.push_byte('e')
+        out.push_i64(d.exponent)
+    } else {
+        let neg_exp: u64 = i64_abs_u64(d.exponent)
+        if len > neg_exp {
+            let dot_pos: u64 = len - neg_exp
+            out.push_str_range(digits, 0u64, dot_pos)
+            out.push_byte('.')
+            out.push_str_range(digits, dot_pos, neg_exp)
+        } else {
+            let leading_zeros: u64 = neg_exp - len
+            if leading_zeros < 6u64 {
+                out.push_str("0.")
+                for _ in 0u64..leading_zeros {
+                    out.push_byte('0')
+                }
+                out.push_str(digits)
+            } else if len == 1u64 {
+                out.push_str(digits)
+                out.push_byte('e')
+                out.push_i64(d.exponent)
+            } else {
+                let sci_exp: i64 = 0i64 - (neg_exp - (len - 1u64)).to_i64()
+                out.push_byte(digits.byte(0u64))
+                out.push_byte('.')
+                out.push_str_range(digits, 1u64, len - 1u64)
+                out.push_byte('e')
+                out.push_i64(sci_exp)
+            }
+        }
+    }
+}
+
+impl std.Eq for Decimal {
+    @inline
+    fn eq(a: Self, b: Self) -> bool {
+        Decimal.ion_eq(a, b)
+    }
+}
+
+impl std.Show for Decimal {
+    fn show(x: Self, mut s: str) {
+        s.push(x.to_str())
+    }
+}

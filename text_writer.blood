@@ -1,0 +1,720 @@
+/// Amazon Ion 1.0 compact & pretty text writer and Ion-to-JSON downconverter.
+///
+/// Writes directly into `std.text.Builder` with run-based escape scanning (zero per-byte
+/// intermediate string allocations).
+namespace ion
+
+// ---------------------------------------------------------------------------
+// Symbol quoting & escaping rules (Amazon Ion 1.0 Spec)
+// ---------------------------------------------------------------------------
+
+/// True iff `b` is an ASCII letter (`A-Z`, `a-z`), `_`, or `$`.
+@inline
+priv fn is_ident_start_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
+}
+
+/// True iff `b` is an ASCII alphanumeric, `_`, or `$`.
+@inline
+priv fn is_ident_part_byte(b: u8) -> bool {
+    is_ident_start_byte(b) || (b >= '0' && b <= '9')
+}
+
+/// True iff `b` is an ASCII decimal digit `'0'..'9'`.
+@inline
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// True iff `s` matches `$<digits>` (symbol ID syntax) or `$ion_<digits>_<digits>` (IVM syntax).
+priv fn resembles_sid_or_ivm(s: str) -> bool {
+    let n: u64 = s.len()
+    if n < 2u64 || s.byte(0u64) != '$' {
+        return false
+    }
+    // Check `$<digits>` (all bytes after `$` are ASCII digits).
+    let all_digits: bool = for i in 1u64..n {
+        if !is_ascii_digit(s.byte(i)) {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_digits {
+        return true
+    }
+    // Check `$ion_<digits>_<digits>`.
+    if n < 8u64 || !s.starts_with(r"$ion_") {
+        return false
+    }
+    let pos: u64 = 5u64
+    let major_start: u64 = pos
+    while pos < n && is_ascii_digit(s.byte(pos)) {
+        pos += 1u64
+    }
+    if pos == major_start || pos >= n || s.byte(pos) != '_' {
+        return false
+    }
+    pos += 1u64
+    let minor_start: u64 = pos
+    while pos < n && is_ascii_digit(s.byte(pos)) {
+        pos += 1u64
+    }
+    pos > minor_start && pos == n
+}
+
+/// True iff `s` can be written as an unquoted Ion 1.0 identifier symbol.
+///
+/// Rejects empty strings, non-identifier characters, Ion keywords (`true`, `false`, `null`, `nan`),
+/// symbol ID spellings (`$0`, `$12`), and IVM spellings (`$ion_1_0`). Lone `$` is valid unquoted.
+pub fn is_unquoted_symbol_text(s: str) -> bool {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return false
+    }
+    let first: u8 = s.byte(0u64)
+    if !is_ident_start_byte(first) {
+        return false
+    }
+    for i in 1u64..n {
+        if !is_ident_part_byte(s.byte(i)) {
+            return false
+        }
+    }
+    if first == '$' {
+        return !resembles_sid_or_ivm(s)
+    }
+    if s == "true" || s == "false" || s == "null" || s == "nan" {
+        return false
+    }
+    true
+}
+
+/// Escape string for an ASCII byte inside an Ion string/quoted symbol, or `""` if written verbatim.
+priv fn ion_text_escape(b: u8) -> str {
+    match b {
+        0u8 => r"\0",
+        7u8 => r"\a",
+        8u8 => r"\b",
+        9u8 => r"\t",
+        10u8 => r"\n",
+        11u8 => r"\v",
+        12u8 => r"\f",
+        13u8 => r"\r",
+        34u8 => "\\\"",
+        39u8 => r"\'",
+        92u8 => r"\\",
+        _ => "",
+    }
+}
+
+/// Append `\xHH` lowercase hex escape for `b`.
+@inline
+priv fn push_hex_escape_x(mut out: std.text.Builder, b: u8) {
+    out.push_str(r"\x")
+    out.push_hex(b.to_u64(), 2u64, .Lower)
+}
+
+/// Append escaped body of an Ion string or quoted symbol directly into `out`.
+priv fn push_escaped_ion_text(mut out: std.text.Builder, s: str) {
+    let n: u64 = s.len()
+    let run_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b < 0x20u8 || b == '"' || b == '\'' || b == '\\' {
+            if i > run_start {
+                out.push_str_range(s, run_start, i - run_start)
+            }
+            let esc: str = ion_text_escape(b)
+            if !esc.is_empty() {
+                out.push_str(esc)
+            } else {
+                push_hex_escape_x(mut out, b)
+            }
+            run_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if n > run_start {
+        out.push_str_range(s, run_start, n - run_start)
+    }
+}
+
+/// Append an Ion symbol token (unquoted identifier when safe, else single-quoted `'...'`).
+priv fn push_symbol_text(mut out: std.text.Builder, s: str) {
+    if is_unquoted_symbol_text(s) {
+        out.push_str(s)
+    } else {
+        out.push_byte('\'')
+        push_escaped_ion_text(mut out, s)
+        out.push_byte('\'')
+    }
+}
+
+/// Append an Ion short string `"..."`.
+priv fn push_string_text(mut out: std.text.Builder, s: str) {
+    out.push_byte('"')
+    push_escaped_ion_text(mut out, s)
+    out.push_byte('"')
+}
+
+/// Append an Ion 1.0 float literal (`nan`, `+inf`, `-inf`, `-0e0`, or shortest round-trip with `e`).
+priv fn push_float_text(mut out: std.text.Builder, f: f64) {
+    if f64_is_nan(f) {
+        out.push_str("nan")
+        return
+    }
+    if f64_is_infinite(f) {
+        if f64_is_sign_negative(f) {
+            out.push_str("-inf")
+        } else {
+            out.push_str("+inf")
+        }
+        return
+    }
+    if f == 0.0 {
+        if f64_is_neg_zero(f) {
+            out.push_str("-0e0")
+        } else {
+            out.push_str("0e0")
+        }
+        return
+    }
+    let tmp: str = ""
+    std.text.push_f64_shortest(mut tmp, f)
+    out.push_str(tmp)
+    // In Ion 1.0, numbers without `e`/`E` are ints or decimals, never floats.
+    let has_e: bool = for i in 0u64..tmp.len() {
+        let b: u8 = tmp.byte(i)
+        if b == 'e' || b == 'E' {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_e {
+        out.push_str("e0")
+    }
+}
+
+/// Append an Ion 1.0 blob `{{base64}}`.
+priv fn push_blob_text(mut out: std.text.Builder, bytes: [u8]) {
+    out.push_str("{{")
+    if !bytes.is_empty() {
+        out.push_str(std.enc.base64_str(bytes, .Standard))
+    }
+    out.push_str("}}")
+}
+
+/// Append an Ion 1.0 short clob `{{"..."}}` escaping controls, `"`, `\`, and non-ASCII bytes (`>= 0x7F`).
+priv fn push_clob_text(mut out: std.text.Builder, bytes: [u8]) {
+    out.push_str("{{\"")
+    for b in bytes {
+        if b >= 0x20u8 && b < 0x7Fu8 && b != '"' && b != '\\' {
+            out.push_byte(b)
+        } else if b == '\'' {
+            out.push_byte('\'')
+        } else {
+            let esc: str = ion_text_escape(b)
+            if !esc.is_empty() {
+                out.push_str(esc)
+            } else {
+                push_hex_escape_x(mut out, b)
+            }
+        }
+    }
+    out.push_str("\"}}")
+}
+
+/// Append an Ion 1.0 typed null (`null`, `null.bool`, `null.int`, ...).
+priv fn push_null_text(mut out: std.text.Builder, ty: IonType) {
+    if ty is .Null {
+        out.push_str("null")
+    } else {
+        out.push_str("null.")
+        out.push_str(ty.type_name())
+    }
+}
+
+/// Append `count` spaces for pretty indentation.
+priv fn push_indent(mut out: std.text.Builder, spaces: u64) {
+    for _ in 0u64..spaces {
+        out.push_byte(' ')
+    }
+}
+
+/// Write a single `Element` into `out` according to `opts` at nesting `depth`.
+pub fn push_element_text(
+    mut out: std.text.Builder,
+    elem: Element,
+    opts: WriteOptions,
+    depth: u64,
+) fails { Error } {
+    if depth > opts.max_depth {
+        fail ion_err(.DepthLimitExceeded, 0u64, "Ion text writer exceeded max_depth")
+    }
+    for ann in elem.annotations {
+        push_symbol_text(mut out, ann)
+        out.push_str("::")
+    }
+    match elem.value {
+        .Null(ty) => push_null_text(mut out, ty),
+        .Bool(b) => out.push_bool(b),
+        .Int(n) => n.push_text(mut out),
+        .Float(f) => push_float_text(mut out, f),
+        .Decimal(d) => d.push_text(mut out),
+        .Timestamp(ts) => ts.push_text(mut out),
+        .String(s) => push_string_text(mut out, s),
+        .Symbol(s) => push_symbol_text(mut out, s),
+        .Blob(b) => push_blob_text(mut out, b.view_of()),
+        .Clob(c) => push_clob_text(mut out, c.view_of()),
+        .List(items) => {
+            if items.is_empty() {
+                out.push_str("[]")
+            } else if opts.pretty {
+                out.push_str("[\n")
+                let child_indent: u64 = (depth + 1u64) * opts.indent
+                for i in 0u64..items.len() {
+                    push_indent(mut out, child_indent)
+                    push_element_text(mut out, items[i], opts, depth + 1u64)?
+                    if i + 1u64 < items.len() {
+                        out.push_byte(',')
+                    }
+                    out.push_byte('\n')
+                }
+                push_indent(mut out, depth * opts.indent)
+                out.push_byte(']')
+            } else {
+                out.push_byte('[')
+                for i in 0u64..items.len() {
+                    if i > 0u64 {
+                        out.push_str(", ")
+                    }
+                    push_element_text(mut out, items[i], opts, depth + 1u64)?
+                }
+                out.push_byte(']')
+            }
+        },
+        .SExp(items) => {
+            if items.is_empty() {
+                out.push_str("()")
+            } else {
+                out.push_byte('(')
+                for i in 0u64..items.len() {
+                    if i > 0u64 {
+                        out.push_byte(' ')
+                    }
+                    push_element_text(mut out, items[i], opts, depth + 1u64)?
+                }
+                out.push_byte(')')
+            }
+        },
+        .Struct(fields) => {
+            if fields.is_empty() {
+                out.push_str("{}")
+            } else if opts.pretty {
+                out.push_str("{\n")
+                let child_indent: u64 = (depth + 1u64) * opts.indent
+                for i in 0u64..fields.len() {
+                    push_indent(mut out, child_indent)
+                    push_symbol_text(mut out, fields[i].0)
+                    out.push_str(": ")
+                    push_element_text(mut out, fields[i].1, opts, depth + 1u64)?
+                    if i + 1u64 < fields.len() {
+                        out.push_byte(',')
+                    }
+                    out.push_byte('\n')
+                }
+                push_indent(mut out, depth * opts.indent)
+                out.push_byte('}')
+            } else {
+                out.push_byte('{')
+                for i in 0u64..fields.len() {
+                    if i > 0u64 {
+                        out.push_str(", ")
+                    }
+                    push_symbol_text(mut out, fields[i].0)
+                    out.push_str(": ")
+                    push_element_text(mut out, fields[i].1, opts, depth + 1u64)?
+                }
+                out.push_byte('}')
+            }
+        },
+    }
+}
+
+/// Format a stream of Ion elements into Ion 1.0 text using `opts`.
+pub fn write_text_with(elements: [Element], opts: WriteOptions) -> str fails { Error } {
+    let out: std.text.Builder = std.text.Builder.new()
+    for i in 0u64..elements.len() {
+        if i > 0u64 {
+            out.push_byte('\n')
+        }
+        push_element_text(mut out, elements[i], opts, 0u64)?
+    }
+    out.finish()
+}
+
+/// Infallible recursive writer for in-memory Ion elements (used by `write_text`, `to_text`, `Show`).
+priv fn push_element_text_raw(
+    mut out: std.text.Builder,
+    elem: Element,
+    pretty: bool,
+    indent: u64,
+    depth: u64,
+) {
+    for ann in elem.annotations {
+        push_symbol_text(mut out, ann)
+        out.push_str("::")
+    }
+    match elem.value {
+        .Null(ty) => push_null_text(mut out, ty),
+        .Bool(b) => out.push_bool(b),
+        .Int(n) => n.push_text(mut out),
+        .Float(f) => push_float_text(mut out, f),
+        .Decimal(d) => d.push_text(mut out),
+        .Timestamp(ts) => ts.push_text(mut out),
+        .String(s) => push_string_text(mut out, s),
+        .Symbol(s) => push_symbol_text(mut out, s),
+        .Blob(b) => push_blob_text(mut out, b.view_of()),
+        .Clob(c) => push_clob_text(mut out, c.view_of()),
+        .List(items) => {
+            if items.is_empty() {
+                out.push_str("[]")
+            } else if pretty {
+                out.push_str("[\n")
+                let child_indent: u64 = (depth + 1u64) * indent
+                for i in 0u64..items.len() {
+                    push_indent(mut out, child_indent)
+                    push_element_text_raw(mut out, items[i], true, indent, depth + 1u64)
+                    if i + 1u64 < items.len() {
+                        out.push_byte(',')
+                    }
+                    out.push_byte('\n')
+                }
+                push_indent(mut out, depth * indent)
+                out.push_byte(']')
+            } else {
+                out.push_byte('[')
+                for i in 0u64..items.len() {
+                    if i > 0u64 {
+                        out.push_str(", ")
+                    }
+                    push_element_text_raw(mut out, items[i], false, indent, depth + 1u64)
+                }
+                out.push_byte(']')
+            }
+        },
+        .SExp(items) => {
+            if items.is_empty() {
+                out.push_str("()")
+            } else {
+                out.push_byte('(')
+                for i in 0u64..items.len() {
+                    if i > 0u64 {
+                        out.push_byte(' ')
+                    }
+                    push_element_text_raw(mut out, items[i], pretty, indent, depth + 1u64)
+                }
+                out.push_byte(')')
+            }
+        },
+        .Struct(fields) => {
+            if fields.is_empty() {
+                out.push_str("{}")
+            } else if pretty {
+                out.push_str("{\n")
+                let child_indent: u64 = (depth + 1u64) * indent
+                for i in 0u64..fields.len() {
+                    push_indent(mut out, child_indent)
+                    push_symbol_text(mut out, fields[i].0)
+                    out.push_str(": ")
+                    push_element_text_raw(mut out, fields[i].1, true, indent, depth + 1u64)
+                    if i + 1u64 < fields.len() {
+                        out.push_byte(',')
+                    }
+                    out.push_byte('\n')
+                }
+                push_indent(mut out, depth * indent)
+                out.push_byte('}')
+            } else {
+                out.push_byte('{')
+                for i in 0u64..fields.len() {
+                    if i > 0u64 {
+                        out.push_str(", ")
+                    }
+                    push_symbol_text(mut out, fields[i].0)
+                    out.push_str(": ")
+                    push_element_text_raw(mut out, fields[i].1, false, indent, depth + 1u64)
+                }
+                out.push_byte('}')
+            }
+        },
+    }
+}
+
+/// Format a stream of Ion elements into compact Ion 1.0 text.
+pub fn write_text(elements: [Element]) -> str {
+    let out: std.text.Builder = std.text.Builder.new()
+    for i in 0u64..elements.len() {
+        if i > 0u64 {
+            out.push_byte('\n')
+        }
+        push_element_text_raw(mut out, elements[i], false, 2u64, 0u64)
+    }
+    out.finish()
+}
+
+/// Format a stream of Ion elements into pretty-printed (2-space indented) Ion 1.0 text.
+pub fn write_text_pretty(elements: [Element]) -> str {
+    let out: std.text.Builder = std.text.Builder.new()
+    for i in 0u64..elements.len() {
+        if i > 0u64 {
+            out.push_byte('\n')
+        }
+        push_element_text_raw(mut out, elements[i], true, 2u64, 0u64)
+    }
+    out.finish()
+}
+
+/// Format a single `Element` into compact Ion 1.0 text.
+pub fn Element.to_text(elem: Element) -> str {
+    let out: std.text.Builder = std.text.Builder.new()
+    push_element_text_raw(mut out, elem, false, 2u64, 0u64)
+    out.finish()
+}
+
+/// Format a single `Element` into pretty Ion 1.0 text.
+pub fn Element.to_text_pretty(elem: Element) -> str {
+    let out: std.text.Builder = std.text.Builder.new()
+    push_element_text_raw(mut out, elem, true, 2u64, 0u64)
+    out.finish()
+}
+
+impl std.Show for Element {
+    fn show(x: Self, mut s: str) {
+        s.push(x.to_text())
+    }
+}
+
+impl std.Show for Value {
+    fn show(x: Self, mut s: str) {
+        let e: Element = Element.new(x.clone())
+        s.push(e.to_text())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ion 1.0 -> RFC 8259 JSON Downconversion
+// ---------------------------------------------------------------------------
+
+/// Append `\u00HH` JSON escape for control byte `b < 0x20`.
+priv fn push_json_ctrl_escape(mut out: std.text.Builder, b: u8) {
+    match b {
+        8u8 => out.push_str(r"\b"),
+        9u8 => out.push_str(r"\t"),
+        10u8 => out.push_str(r"\n"),
+        12u8 => out.push_str(r"\f"),
+        13u8 => out.push_str(r"\r"),
+        _ => {
+            out.push_str(r"\u00")
+            out.push_hex(b.to_u64(), 2u64, .Lower)
+        },
+    }
+}
+
+/// Append a quoted, RFC 8259 escaped JSON string.
+priv fn push_json_string(mut out: std.text.Builder, s: str) {
+    out.push_byte('"')
+    let n: u64 = s.len()
+    let run_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b < 0x20u8 || b == '"' || b == '\\' {
+            if i > run_start {
+                out.push_str_range(s, run_start, i - run_start)
+            }
+            if b == '"' {
+                out.push_str("\\\"")
+            } else if b == '\\' {
+                out.push_str(r"\\")
+            } else {
+                push_json_ctrl_escape(mut out, b)
+            }
+            run_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if n > run_start {
+        out.push_str_range(s, run_start, n - run_start)
+    }
+    out.push_byte('"')
+}
+
+/// Downconvert an Ion Clob into a JSON string (ISO-8859-1 / Latin-1 byte-to-codepoint mapping per Ion spec).
+priv fn push_json_clob(mut out: std.text.Builder, bytes: [u8]) {
+    out.push_byte('"')
+    for b in bytes {
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str(r"\\")
+        } else if b < 0x20u8 {
+            push_json_ctrl_escape(mut out, b)
+        } else if b < 0x80u8 {
+            out.push_byte(b)
+        } else {
+            let _ = out.push_scalar(b.to_u32())
+        }
+    }
+    out.push_byte('"')
+}
+
+/// Downconvert a single Ion `Element` into RFC 8259 JSON (annotations stripped, typed nulls -> `null`,
+/// non-finite floats -> `null`, symbols/timestamps/blobs/clobs -> strings, s-exps -> arrays).
+priv fn push_json_element(
+    mut out: std.text.Builder,
+    elem: Element,
+    pretty: bool,
+    indent: u64,
+    depth: u64,
+) {
+    match elem.value {
+        .Null(_) => out.push_str("null"),
+        .Bool(b) => out.push_bool(b),
+        .Int(n) => n.push_text(mut out),
+        .Float(f) => {
+            if f64_is_nan(f) || f64_is_infinite(f) {
+                out.push_str("null")
+            } else if f == 0.0 {
+                if f64_is_neg_zero(f) {
+                    out.push_str("-0")
+                } else {
+                    out.push_byte('0')
+                }
+            } else {
+                let tmp: str = ""
+                std.text.push_f64_shortest(mut tmp, f)
+                out.push_str(tmp)
+            }
+        },
+        .Decimal(d) => d.push_json(mut out),
+        .Timestamp(ts) => {
+            out.push_byte('"')
+            ts.push_text(mut out)
+            out.push_byte('"')
+        },
+        .String(s) => push_json_string(mut out, s),
+        .Symbol(s) => push_json_string(mut out, s),
+        .Blob(b) => {
+            out.push_byte('"')
+            if !b.is_empty() {
+                out.push_str(std.enc.base64_str(b.view_of(), .Standard))
+            }
+            out.push_byte('"')
+        },
+        .Clob(c) => push_json_clob(mut out, c.view_of()),
+        .List(items) => push_json_array(mut out, items.view_of(), pretty, indent, depth),
+        .SExp(items) => push_json_array(mut out, items.view_of(), pretty, indent, depth),
+        .Struct(fields) => {
+            if fields.is_empty() {
+                out.push_str("{}")
+            } else if pretty {
+                out.push_str("{\n")
+                let child_indent: u64 = (depth + 1u64) * indent
+                for i in 0u64..fields.len() {
+                    push_indent(mut out, child_indent)
+                    push_json_string(mut out, fields[i].0)
+                    out.push_str(": ")
+                    push_json_element(mut out, fields[i].1, true, indent, depth + 1u64)
+                    if i + 1u64 < fields.len() {
+                        out.push_byte(',')
+                    }
+                    out.push_byte('\n')
+                }
+                push_indent(mut out, depth * indent)
+                out.push_byte('}')
+            } else {
+                out.push_byte('{')
+                for i in 0u64..fields.len() {
+                    if i > 0u64 {
+                        out.push_byte(',')
+                    }
+                    push_json_string(mut out, fields[i].0)
+                    out.push_byte(':')
+                    push_json_element(mut out, fields[i].1, false, indent, depth + 1u64)
+                }
+                out.push_byte('}')
+            }
+        },
+    }
+}
+
+/// Format an Ion `List` or `SExp` as a JSON array.
+priv fn push_json_array(
+    mut out: std.text.Builder,
+    items: [Element],
+    pretty: bool,
+    indent: u64,
+    depth: u64,
+) {
+    if items.is_empty() {
+        out.push_str("[]")
+        return
+    }
+    if pretty {
+        out.push_str("[\n")
+        let child_indent: u64 = (depth + 1u64) * indent
+        for i in 0u64..items.len() {
+            push_indent(mut out, child_indent)
+            push_json_element(mut out, items[i], true, indent, depth + 1u64)
+            if i + 1u64 < items.len() {
+                out.push_byte(',')
+            }
+            out.push_byte('\n')
+        }
+        push_indent(mut out, depth * indent)
+        out.push_byte(']')
+    } else {
+        out.push_byte('[')
+        for i in 0u64..items.len() {
+            if i > 0u64 {
+                out.push_byte(',')
+            }
+            push_json_element(mut out, items[i], false, indent, depth + 1u64)
+        }
+        out.push_byte(']')
+    }
+}
+
+/// Downconvert a single `Element` to compact RFC 8259 JSON.
+pub fn to_json_element(elem: Element) -> str {
+    let out: std.text.Builder = std.text.Builder.new()
+    push_json_element(mut out, elem, false, 2u64, 0u64)
+    out.finish()
+}
+
+/// Downconvert an Ion stream to compact RFC 8259 JSON.
+/// A single-element stream emits that JSON value directly; an empty or multi-element stream emits a JSON array.
+pub fn to_json(elements: [Element]) -> str {
+    let out: std.text.Builder = std.text.Builder.new()
+    if elements.len() == 1u64 {
+        push_json_element(mut out, elements[0u64], false, 2u64, 0u64)
+    } else {
+        push_json_array(mut out, elements, false, 2u64, 0u64)
+    }
+    out.finish()
+}
+
+/// Downconvert an Ion stream to pretty-printed RFC 8259 JSON (2-space indent).
+pub fn to_json_pretty(elements: [Element]) -> str {
+    let out: std.text.Builder = std.text.Builder.new()
+    if elements.len() == 1u64 {
+        push_json_element(mut out, elements[0u64], true, 2u64, 0u64)
+    } else {
+        push_json_array(mut out, elements, true, 2u64, 0u64)
+    }
+    out.finish()
+}

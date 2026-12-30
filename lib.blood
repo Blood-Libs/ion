@@ -1,0 +1,81 @@
+/// Unified public API and format transcoder for Amazon Ion 1.0 (Text, Binary, and JSON).
+namespace ion
+
+/// True iff `bytes` begins with an Ion 1.0 Binary Version Marker (`0xE0 0x01 0x00 0xEA`).
+@inline
+pub fn is_binary(bytes: [u8]) -> bool {
+    bytes.len() >= 4u64
+        && bytes[0u64] == 0xE0u8
+        && bytes[1u64] == 0x01u8
+        && bytes[2u64] == 0x00u8
+        && bytes[3u64] == 0xEAu8
+}
+
+/// True iff `bytes` starts with any 4-byte binary Ion Version Marker envelope (`0xE0 _ _ 0xEA`).
+@inline
+priv fn looks_like_binary_ivm(bytes: [u8]) -> bool {
+    bytes.len() >= 4u64 && bytes[0u64] == 0xE0u8 && bytes[3u64] == 0xEAu8
+}
+
+/// Auto-detect Ion 1.0 Binary (via IVM `0xE0 0x01 0x00 0xEA`) vs UTF-8 Ion 1.0 Text and decode all elements.
+pub fn read_all_with(bytes: [u8], opts: ReadOptions) -> Vec<Element> fails { Error } {
+    if looks_like_binary_ivm(bytes) {
+        return read_binary_with(bytes, opts)?
+    }
+    let text: str = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { at } => fail ion_err(.InvalidUtf8, at, "input is neither binary Ion nor valid UTF-8 text"),
+    }
+    read_text_with(text, opts)?
+}
+
+/// Auto-detect Ion 1.0 Binary vs Text and decode all application elements with default `ReadOptions`.
+pub fn read_all(bytes: [u8]) -> Vec<Element> fails { Error } {
+    read_all_with(bytes, ReadOptions.default())?
+}
+
+/// Auto-detect Ion 1.0 Binary vs Text and decode exactly one application `Element`.
+/// Fails with `UnexpectedEof` if the stream has 0 elements, or `TrailingData` if it has > 1.
+pub fn read_one(bytes: [u8]) -> Element fails { Error } {
+    let items: Vec<Element> = read_all(bytes)?
+    if items.is_empty() {
+        fail ion_err(.UnexpectedEof, 0u64, "expected one Ion element, found empty stream")
+    }
+    if items.len() > 1u64 {
+        fail ion_err(.TrailingData, 0u64, "expected single Ion element, found multiple values")
+    }
+    let one: Element = items[0u64].clone()
+    one
+}
+
+/// Read exactly one application `Element` from an Ion 1.0 text string.
+pub fn read_one_text(s: str) -> Element fails { Error } {
+    let items: Vec<Element> = read_text(s)?
+    if items.is_empty() {
+        fail ion_err(.UnexpectedEof, 0u64, "expected one Ion element, found empty text stream")
+    }
+    if items.len() > 1u64 {
+        fail ion_err(.TrailingData, 0u64, "expected single Ion element, found multiple values")
+    }
+    let one: Element = items[0u64].clone()
+    one
+}
+
+/// Transcode Ion 1.0 Text directly to Ion 1.0 Binary (with automatic IVM + local symbol table).
+pub fn text_to_binary(s: str) -> Vec<u8> fails { Error } {
+    let elems: Vec<Element> = read_text(s)?
+    write_binary(elems.view_of())?
+}
+
+/// Transcode Ion 1.0 Binary directly to compact Ion 1.0 Text.
+pub fn binary_to_text(bytes: [u8]) -> str fails { Error } {
+    let elems: Vec<Element> = read_binary(bytes)?
+    write_text(elems.view_of())
+}
+
+/// Transcode Ion 1.0 Binary directly to pretty-printed Ion 1.0 Text.
+pub fn binary_to_text_pretty(bytes: [u8]) -> str fails { Error } {
+    let elems: Vec<Element> = read_binary(bytes)?
+    write_text_pretty(elems.view_of())
+}

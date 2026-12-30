@@ -1,0 +1,110 @@
+/// Error types and configuration options for Amazon Ion 1.0 text/binary codecs.
+namespace ion
+
+/// Specific classification of an Ion 1.0 reading, writing, or data-model error.
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    /// Input ended before a value, token, escape, or container was complete.
+    UnexpectedEof,
+    /// Malformed Ion 1.0 text grammar or unexpected delimiter/token.
+    InvalidSyntax,
+    /// Input bytes are not valid UTF-8.
+    InvalidUtf8,
+    /// Invalid escape sequence or surrogate pair in string, symbol, or clob.
+    InvalidEscape,
+    /// Invalid integer, float, or decimal literal or binary representation.
+    InvalidNumber,
+    /// Invalid Ion 1.0 timestamp syntax, calendar date, offset, or fractional second.
+    InvalidTimestamp,
+    /// Invalid Base64 payload or delimiter in an Ion blob.
+    InvalidBlob,
+    /// Non-ASCII byte or invalid escape in an Ion clob.
+    InvalidClob,
+    /// Invalid or reserved binary type descriptor or illegal length nibble.
+    InvalidTypeDescriptor,
+    /// Missing, malformed, or unsupported Ion Version Marker (only Ion 1.0 is supported).
+    InvalidIvm,
+    /// Malformed annotation wrapper or annotation syntax.
+    InvalidAnnotation,
+    /// Malformed local or shared symbol table definition.
+    InvalidSymbolTable,
+    /// Referenced symbol ID is out of range or has unknown text (`$0` / null slot).
+    UnknownSymbolId,
+    /// Container nesting depth exceeded `max_depth`.
+    DepthLimitExceeded,
+    /// Cumulative decoded payload bytes exceeded `max_allocation_bytes`.
+    AllocationLimitExceeded,
+    /// Unexpected extra values when reading a single value.
+    TrailingData,
+    /// Numeric range or VarInt/VarUInt overflow.
+    Overflow,
+    /// Invalid API call or unsupported conversion.
+    InvalidOperation,
+}
+
+/// Structured Ion error carrying its kind, byte offset in the input (0 if N/A), and diagnostic message.
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: ErrorKind,
+    pub offset: u64,
+    pub message: str,
+}
+
+/// Construct an Ion `Error`.
+@inline
+pub fn Error.new(kind: ErrorKind, offset: u64, message: str) -> Error {
+    Error { kind, offset, message: message.clone() }
+}
+
+/// Internal shorthand for building an `Error`.
+@inline
+priv fn ion_err(kind: ErrorKind, offset: u64, message: str) -> Error {
+    Error { kind, offset, message: message.clone() }
+}
+
+/// Default anti-DoS maximum container nesting depth.
+pub const DEFAULT_MAX_DEPTH: u64 = 128
+
+/// Default anti-DoS maximum cumulative decoded payload bytes (64 MiB).
+pub const DEFAULT_MAX_ALLOCATION_BYTES: u64 = 67_108_864
+
+/// Configuration options for Ion 1.0 text and binary readers.
+@derive(Copy, Eq, Show)
+pub struct ReadOptions {
+    /// Maximum allowed container nesting depth (top-level values are at depth 0).
+    pub max_depth: u64 = DEFAULT_MAX_DEPTH,
+    /// Maximum cumulative payload bytes allocated while decoding strings, blobs, clobs, and containers.
+    pub max_allocation_bytes: u64 = DEFAULT_MAX_ALLOCATION_BYTES,
+}
+
+impl std.Default for ReadOptions {
+    @inline
+    fn default() -> Self {
+        ReadOptions {
+            max_depth: DEFAULT_MAX_DEPTH,
+            max_allocation_bytes: DEFAULT_MAX_ALLOCATION_BYTES,
+        }
+    }
+}
+
+/// Configuration options for Ion 1.0 text and binary writers.
+@derive(Copy, Eq, Show)
+pub struct WriteOptions {
+    /// Pretty-print text output with newlines and indentation.
+    pub pretty: bool = false,
+    /// Spaces per indentation level when `pretty` is `true`.
+    pub indent: u64 = 2,
+    /// Maximum allowed container nesting depth during encoding.
+    pub max_depth: u64 = DEFAULT_MAX_DEPTH,
+}
+
+impl std.Default for WriteOptions {
+    @inline
+    fn default() -> Self {
+        WriteOptions {
+            pretty: false,
+            indent: 2,
+            max_depth: DEFAULT_MAX_DEPTH,
+        }
+    }
+}

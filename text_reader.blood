@@ -1,0 +1,1278 @@
+/// Complete Amazon Ion 1.0 Text Reader (`read_text`, `read_text_with`).
+///
+/// Supports comments (`//`, `/* ... */`), all 13 Ion types + typed nulls, arbitrary annotations,
+/// dec/hex/bin integers with `_`, exact decimals & floats, ISO-8601/W3C timestamps of all precisions,
+/// short/long concatenated strings with full escape handling (`\xNN`, `\uXXXX` + surrogate pairs,
+/// `\UXXXXXXXX`, `\NL`), Base64 blobs, short/long clobs, structs with duplicate fields & trailing commas,
+/// lists, S-expressions with operator symbols, IVM resets (`$ion_1_0`), and local symbol tables
+/// (`$ion_symbol_table::{ symbols: [...], imports: ... }`).
+namespace ion
+
+/// Mutable cursor and decoder state for the Ion 1.0 text reader.
+priv struct TextState {
+    priv pos: u64,
+    priv alloc_bytes: u64,
+    priv opts: ReadOptions,
+    priv symtab: SymbolTable,
+}
+
+/// Account for `n` allocated payload bytes against `opts.max_allocation_bytes`.
+@inline
+priv fn text_charge(mut st: TextState, n: u64, at: u64) fails { Error } {
+    if n > st.opts.max_allocation_bytes || st.alloc_bytes > st.opts.max_allocation_bytes - n {
+        fail ion_err(.AllocationLimitExceeded, at, "Ion text reader exceeded max_allocation_bytes")
+    }
+    st.alloc_bytes += n
+}
+
+/// True iff `b` is Ion 1.0 whitespace (`SP`, `\t`, `\n`, `\v`, `\f`, `\r`).
+@inline
+priv fn is_ion_ws(b: u8) -> bool {
+    b == ' ' || (b >= 9u8 && b <= 13u8)
+}
+
+/// True iff `b` is an Ion 1.0 S-expression operator character (`!#%&*+-./;<=>?@^`|~`).
+@inline
+priv fn is_operator_byte(b: u8) -> bool {
+    match b {
+        '!' | '#' | '%' | '&' | '*' | '+' | '-' | '.' | '/' | ';' | '<' | '=' | '>' | '?' | '@' | '^' | '`' | '|' | '~' => true,
+        _ => false,
+    }
+}
+
+/// True iff `s` at `pos` is a valid Ion 1.0 stop delimiter after a scalar literal.
+@inline
+priv fn is_scalar_stop_at(s: str, pos: u64, in_sexp: bool) -> bool {
+    let n: u64 = s.len()
+    if pos >= n {
+        return true
+    }
+    let b: u8 = s.byte(pos)
+    if is_ion_ws(b) {
+        return true
+    }
+    if b == '/' {
+        if in_sexp {
+            return true
+        }
+        return pos + 1u64 < n && (s.byte(pos + 1u64) == '/' || s.byte(pos + 1u64) == '*')
+    }
+    match b {
+        '{' | '}' | '[' | ']' | '(' | ')' | ',' | ':' | '"' | '\'' => true,
+        _ => in_sexp && is_operator_byte(b),
+    }
+}
+
+/// Skip Ion whitespace only (used inside blobs and clobs where comments are forbidden).
+priv fn skip_ws_only(s: str, mut st: TextState) {
+    let n: u64 = s.len()
+    while st.pos < n && is_ion_ws(s.byte(st.pos)) {
+        st.pos += 1u64
+    }
+}
+
+/// Skip any mix of Ion whitespace and `//` or `/* ... */` comments.
+priv fn skip_ws_and_comments(s: str, mut st: TextState) fails { Error } {
+    let n: u64 = s.len()
+    while st.pos < n {
+        let b: u8 = s.byte(st.pos)
+        if is_ion_ws(b) {
+            st.pos += 1u64
+            continue
+        }
+        if b == '/' && st.pos + 1u64 < n {
+            let next: u8 = s.byte(st.pos + 1u64)
+            if next == '/' {
+                st.pos += 2u64
+                while st.pos < n {
+                    let c: u8 = s.byte(st.pos)
+                    if c == '\n' || c == '\r' {
+                        break
+                    }
+                    st.pos += 1u64
+                }
+                continue
+            } else if next == '*' {
+                let start: u64 = st.pos
+                st.pos += 2u64
+                let closed: bool = false
+                while st.pos + 1u64 < n {
+                    if s.byte(st.pos) == '*' && s.byte(st.pos + 1u64) == '/' {
+                        st.pos += 2u64
+                        closed = true
+                        break
+                    }
+                    st.pos += 1u64
+                }
+                if !closed {
+                    fail ion_err(.UnexpectedEof, start, "unterminated block comment")
+                }
+                continue
+            }
+        }
+        break
+    }
+}
+
+/// Parse exactly `count` ASCII hexadecimal digits into a `u32`.
+priv fn parse_hex_digits(s: str, mut st: TextState, count: u64) -> u32 fails { Error } {
+    let start: u64 = st.pos
+    if st.pos + count > s.len() {
+        fail ion_err(.InvalidEscape, start, "truncated hex escape sequence")
+    }
+    let val: u32 = 0u32
+    for _ in 0u64..count {
+        let b: u8 = s.byte(st.pos)
+        let nib: u8 = std.enc.HEX_VALUES[b.to_u64()]
+        if nib >= 16u8 {
+            fail ion_err(.InvalidEscape, st.pos, "invalid hex digit in escape sequence")
+        }
+        val = (val << 4u32) | nib.to_u32()
+        st.pos += 1u64
+    }
+    val
+}
+
+/// Append a validated Unicode scalar (`0..=0x10FFFF`, non-surrogate) as UTF-8 bytes into `out`.
+priv fn push_utf8_scalar_bytes(mut out: Vec<u8>, cp: u32, at: u64) fails { Error } {
+    if (cp >= 0xD800u32 && cp <= 0xDFFFu32) || cp > 0x10FFFFu32 {
+        fail ion_err(.InvalidEscape, at, "invalid Unicode scalar value in escape")
+    }
+    let _ = out.push_scalar(cp)
+}
+
+/// Parse an Ion 1.0 escape sequence after `\` has been consumed.
+/// When `is_clob` is `true`, `\xHH` emits raw byte `0x00..0xFF` and `\u`/`\U` are rejected.
+priv fn parse_ion_escape(s: str, mut st: TextState, is_clob: bool, mut out: Vec<u8>) fails { Error } {
+    let n: u64 = s.len()
+    if st.pos >= n {
+        fail ion_err(.UnexpectedEof, st.pos, "unexpected EOF after backslash escape")
+    }
+    let esc_pos: u64 = st.pos
+    let b: u8 = s.byte(st.pos)
+    st.pos += 1u64
+    match b {
+        '0' => out.push(0u8),
+        'a' => out.push(7u8),
+        'b' => out.push(8u8),
+        't' => out.push(9u8),
+        'n' => out.push(10u8),
+        'v' => out.push(11u8),
+        'f' => out.push(12u8),
+        'r' => out.push(13u8),
+        '?' => out.push('?'),
+        '/' => out.push('/'),
+        '\\' => out.push('\\'),
+        '"' => out.push('"'),
+        '\'' => out.push('\''),
+        '\n' => {}, // Escaped newline: emits nothing
+        '\r' => {
+            if st.pos < n && s.byte(st.pos) == '\n' {
+                st.pos += 1u64
+            }
+        },
+        'x' => {
+            let v: u32 = parse_hex_digits(s, mut st, 2u64)?
+            if is_clob {
+                out.push(v.to_u8())
+            } else {
+                push_utf8_scalar_bytes(mut out, v, esc_pos)?
+            }
+        },
+        'u' => {
+            if is_clob {
+                fail ion_err(.InvalidEscape, esc_pos, "\\u escape is not allowed in clob")
+            }
+            let cp: u32 = parse_hex_digits(s, mut st, 4u64)?
+            if cp >= 0xD800u32 && cp <= 0xDBFFu32 {
+                // High surrogate: must be immediately followed by `\u` + low surrogate.
+                if st.pos + 2u64 > n || s.byte(st.pos) != '\\' || s.byte(st.pos + 1u64) != 'u' {
+                    fail ion_err(.InvalidEscape, esc_pos, "unpaired high surrogate in \\u escape")
+                }
+                st.pos += 2u64
+                let lo: u32 = parse_hex_digits(s, mut st, 4u64)?
+                if lo < 0xDC00u32 || lo > 0xDFFFu32 {
+                    fail ion_err(.InvalidEscape, esc_pos, "invalid low surrogate after high surrogate")
+                }
+                let combined: u32 = 0x10000u32 + ((cp - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
+                push_utf8_scalar_bytes(mut out, combined, esc_pos)?
+            } else if cp >= 0xDC00u32 && cp <= 0xDFFFu32 {
+                fail ion_err(.InvalidEscape, esc_pos, "unpaired low surrogate in \\u escape")
+            } else {
+                push_utf8_scalar_bytes(mut out, cp, esc_pos)?
+            }
+        },
+        'U' => {
+            if is_clob {
+                fail ion_err(.InvalidEscape, esc_pos, "\\U escape is not allowed in clob")
+            }
+            let cp: u32 = parse_hex_digits(s, mut st, 8u64)?
+            push_utf8_scalar_bytes(mut out, cp, esc_pos)?
+        },
+        _ => fail ion_err(.InvalidEscape, esc_pos, "unrecognized escape sequence"),
+    }
+}
+
+/// Convert a validated UTF-8 byte buffer to an owned `str`.
+priv fn bytes_to_str_checked(move buf: Vec<u8>, at: u64) -> str fails { Error } {
+    try {
+        std.text.from_utf8(buf)?
+    } catch {
+        std.Malformed { .. } => fail ion_err(.InvalidUtf8, at, "invalid UTF-8 in decoded text"),
+    }
+}
+
+/// Parse a short-quoted string (`"..."`) or quoted symbol (`'...'`) delimited by `delim`.
+priv fn parse_short_quoted(s: str, mut st: TextState, delim: u8) -> str fails { Error } {
+    let start: u64 = st.pos
+    let n: u64 = s.len()
+    st.pos += 1u64 // consume opening delimiter
+    let content_start: u64 = st.pos
+    // Fast path: scan for closing delimiter with no escapes.
+    let has_escape: bool = false
+    let scan: u64 = st.pos
+    while scan < n {
+        let b: u8 = s.byte(scan)
+        if b == delim {
+            break
+        }
+        if b == '\\' {
+            has_escape = true
+            break
+        }
+        if b < 0x20u8 && b != '\t' && b != 11u8 && b != 12u8 {
+            fail ion_err(.InvalidSyntax, scan, "unescaped control character or newline in short string/symbol")
+        }
+        scan += 1u64
+    }
+    if !has_escape && scan < n && s.byte(scan) == delim {
+        let byte_len: u64 = scan - content_start
+        text_charge(mut st, byte_len, start)?
+        let out: str = s[content_start..scan].clone()
+        st.pos = scan + 1u64
+        return out
+    }
+    // Slow path: decode escapes into byte buffer.
+    let buf: Vec<u8> = Vec.new<u8>()
+    while st.pos < n {
+        let b: u8 = s.byte(st.pos)
+        if b == delim {
+            st.pos += 1u64
+            text_charge(mut st, buf.len(), start)?
+            return bytes_to_str_checked(move buf, start)?
+        }
+        if b == '\\' {
+            st.pos += 1u64
+            parse_ion_escape(s, mut st, false, mut buf)?
+            continue
+        }
+        if b < 0x20u8 && b != '\t' && b != 11u8 && b != 12u8 {
+            fail ion_err(.InvalidSyntax, st.pos, "unescaped control character or newline in short string/symbol")
+        }
+        buf.push(b)
+        st.pos += 1u64
+    }
+    fail ion_err(.UnexpectedEof, start, "unterminated short string or quoted symbol")
+}
+
+/// True iff `s` has `'''` at `pos`.
+@inline
+priv fn starts_triple_quote(s: str, pos: u64) -> bool {
+    pos + 3u64 <= s.len() && s.byte(pos) == '\'' && s.byte(pos + 1u64) == '\'' && s.byte(pos + 2u64) == '\''
+}
+
+/// Parse one or more adjacent `'''...'''` long string segments separated by whitespace/comments.
+priv fn parse_long_string(s: str, mut st: TextState) -> str fails { Error } {
+    let start: u64 = st.pos
+    let n: u64 = s.len()
+    let buf: Vec<u8> = Vec.new<u8>()
+    while true {
+        if !starts_triple_quote(s, st.pos) {
+            fail ion_err(.InvalidSyntax, st.pos, "expected ''' to begin long string")
+        }
+        st.pos += 3u64
+        let closed: bool = false
+        while st.pos < n {
+            if starts_triple_quote(s, st.pos) {
+                st.pos += 3u64
+                closed = true
+                break
+            }
+            let b: u8 = s.byte(st.pos)
+            if b == '\\' {
+                st.pos += 1u64
+                parse_ion_escape(s, mut st, false, mut buf)?
+                continue
+            }
+            if b == '\r' {
+                st.pos += 1u64
+                if st.pos < n && s.byte(st.pos) == '\n' {
+                    st.pos += 1u64
+                }
+                buf.push('\n')
+                continue
+            }
+            if b < 0x20u8 && !is_ion_ws(b) {
+                fail ion_err(.InvalidSyntax, st.pos, "unescaped control character in long string")
+            }
+            buf.push(b)
+            st.pos += 1u64
+        }
+        if !closed {
+            fail ion_err(.UnexpectedEof, start, "unterminated ''' long string")
+        }
+        // Adjacent long string segments separated only by whitespace/comments concatenate.
+        let saved: u64 = st.pos
+        skip_ws_and_comments(s, mut st)?
+        if !starts_triple_quote(s, st.pos) {
+            st.pos = saved
+            break
+        }
+    }
+    text_charge(mut st, buf.len(), start)?
+    bytes_to_str_checked(move buf, start)?
+}
+
+/// Parse a short clob body `"..."` inside `{{ ... }}`.
+priv fn parse_short_clob(s: str, mut st: TextState) -> Vec<u8> fails { Error } {
+    let start: u64 = st.pos
+    let n: u64 = s.len()
+    st.pos += 1u64 // consume opening `"`
+    let out: Vec<u8> = Vec.new<u8>()
+    while st.pos < n {
+        let b: u8 = s.byte(st.pos)
+        if b == '"' {
+            st.pos += 1u64
+            text_charge(mut st, out.len(), start)?
+            return out
+        }
+        if b == '\\' {
+            st.pos += 1u64
+            parse_ion_escape(s, mut st, true, mut out)?
+            continue
+        }
+        if b >= 0x80u8 || (b < 0x20u8 && b != '\t' && b != 11u8 && b != 12u8) {
+            fail ion_err(.InvalidClob, st.pos, "illegal unescaped byte in short clob")
+        }
+        out.push(b)
+        st.pos += 1u64
+    }
+    fail ion_err(.UnexpectedEof, start, "unterminated short clob")
+}
+
+/// Parse one or more `'''...'''` long clob segments separated by Ion whitespace inside `{{ ... }}`.
+priv fn parse_long_clob(s: str, mut st: TextState) -> Vec<u8> fails { Error } {
+    let start: u64 = st.pos
+    let n: u64 = s.len()
+    let out: Vec<u8> = Vec.new<u8>()
+    while true {
+        st.pos += 3u64
+        let closed: bool = false
+        while st.pos < n {
+            if starts_triple_quote(s, st.pos) {
+                st.pos += 3u64
+                closed = true
+                break
+            }
+            let b: u8 = s.byte(st.pos)
+            if b == '\\' {
+                st.pos += 1u64
+                parse_ion_escape(s, mut st, true, mut out)?
+                continue
+            }
+            if b == '\r' {
+                st.pos += 1u64
+                if st.pos < n && s.byte(st.pos) == '\n' {
+                    st.pos += 1u64
+                }
+                out.push('\n')
+                continue
+            }
+            if b >= 0x80u8 || (b < 0x20u8 && !is_ion_ws(b)) {
+                fail ion_err(.InvalidClob, st.pos, "illegal unescaped byte in long clob")
+            }
+            out.push(b)
+            st.pos += 1u64
+        }
+        if !closed {
+            fail ion_err(.UnexpectedEof, start, "unterminated long clob")
+        }
+        skip_ws_only(s, mut st)
+        if !starts_triple_quote(s, st.pos) {
+            break
+        }
+    }
+    text_charge(mut st, out.len(), start)?
+    out
+}
+
+/// Parse a blob `{{ <base64> }}` or clob `{{"..."}}` / `{{'''...'''}}` starting at `{{`.
+priv fn parse_lob(s: str, mut st: TextState) -> Value fails { Error } {
+    let start: u64 = st.pos
+    let n: u64 = s.len()
+    st.pos += 2u64 // consume `{{`
+    skip_ws_only(s, mut st)
+    if st.pos >= n {
+        fail ion_err(.UnexpectedEof, start, "unterminated blob or clob")
+    }
+    let next: u8 = s.byte(st.pos)
+    if next == '"' {
+        let clob_bytes: Vec<u8> = parse_short_clob(s, mut st)?
+        skip_ws_only(s, mut st)
+        if st.pos + 2u64 > n || s.byte(st.pos) != '}' || s.byte(st.pos + 1u64) != '}' {
+            fail ion_err(.InvalidClob, st.pos, "expected '}}' closing short clob")
+        }
+        st.pos += 2u64
+        return .Clob(move clob_bytes)
+    }
+    if starts_triple_quote(s, st.pos) {
+        let clob_bytes: Vec<u8> = parse_long_clob(s, mut st)?
+        skip_ws_only(s, mut st)
+        if st.pos + 2u64 > n || s.byte(st.pos) != '}' || s.byte(st.pos + 1u64) != '}' {
+            fail ion_err(.InvalidClob, st.pos, "expected '}}' closing long clob")
+        }
+        st.pos += 2u64
+        return .Clob(move clob_bytes)
+    }
+    // Blob: collect Base64 characters skipping Ion whitespace until `}}`.
+    let b64: Vec<u8> = Vec.new<u8>()
+    let closed: bool = false
+    while st.pos < n {
+        let b: u8 = s.byte(st.pos)
+        if b == '}' {
+            if st.pos + 1u64 < n && s.byte(st.pos + 1u64) == '}' {
+                st.pos += 2u64
+                closed = true
+                break
+            }
+            fail ion_err(.InvalidBlob, st.pos, "single '}' inside blob")
+        }
+        if is_ion_ws(b) {
+            st.pos += 1u64
+            continue
+        }
+        b64.push(b)
+        st.pos += 1u64
+    }
+    if !closed {
+        fail ion_err(.UnexpectedEof, start, "unterminated blob")
+    }
+    if b64.is_empty() {
+        return .Blob(Vec.new<u8>())
+    }
+    let decoded: Vec<u8> = try {
+        std.enc.base64_decode_vec(b64.view_of(), .Standard)?
+    } catch {
+        std.Malformed { .. } => fail ion_err(.InvalidBlob, start, "invalid Base64 in blob"),
+    }
+    text_charge(mut st, decoded.len(), start)?
+    .Blob(move decoded)
+}
+
+// ---------------------------------------------------------------------------
+// Timestamps & Numbers (Int, Decimal, Float)
+// ---------------------------------------------------------------------------
+
+/// Parse `count` fixed ASCII digits into a `u32`.
+priv fn parse_fixed_digits(s: str, mut st: TextState, count: u64) -> u32 fails { Error } {
+    if st.pos + count > s.len() {
+        fail ion_err(.InvalidTimestamp, st.pos, "truncated numeric field in timestamp")
+    }
+    let val: u32 = 0u32
+    for _ in 0u64..count {
+        let b: u8 = s.byte(st.pos)
+        if !is_ascii_digit(b) {
+            fail ion_err(.InvalidTimestamp, st.pos, "expected digit in timestamp field")
+        }
+        val = val * 10u32 + (b - '0').to_u32()
+        st.pos += 1u64
+    }
+    val
+}
+
+/// True iff `s` at `pos` looks like the start of an Ion 1.0 timestamp (`YYYYT` or `YYYY-`).
+priv fn looks_like_timestamp(s: str, pos: u64) -> bool {
+    let n: u64 = s.len()
+    if pos + 5u64 > n {
+        return false
+    }
+    is_ascii_digit(s.byte(pos))
+        && is_ascii_digit(s.byte(pos + 1u64))
+        && is_ascii_digit(s.byte(pos + 2u64))
+        && is_ascii_digit(s.byte(pos + 3u64))
+        && (s.byte(pos + 4u64) == 'T' || s.byte(pos + 4u64) == '-')
+}
+
+/// Parse an Ion 1.0 W3C/ISO-8601 timestamp (`2024T`, `2024-01T`, `2024-01-15[T]`,
+/// `2024-01-15T10:30[:00[.123]](Z|+HH:MM|-HH:MM)`).
+priv fn parse_timestamp(s: str, mut st: TextState, in_sexp: bool) -> Timestamp fails { Error } {
+    let start: u64 = st.pos
+    let n: u64 = s.len()
+    let year: u16 = parse_fixed_digits(s, mut st, 4u64)?.to_u16()
+    if st.pos < n && s.byte(st.pos) == 'T' {
+        st.pos += 1u64
+        if !is_scalar_stop_at(s, st.pos, in_sexp) {
+            fail ion_err(.InvalidTimestamp, st.pos, "unexpected trailing character after Year timestamp")
+        }
+        return validate_and_build_timestamp(year, 1u8, 1u8, 0u8, 0u8, 0u8, IonInt.zero(), 0u32, .Year, .Unknown, start)?
+    }
+    if st.pos >= n || s.byte(st.pos) != '-' {
+        fail ion_err(.InvalidTimestamp, st.pos, "expected 'T' or '-' after timestamp year")
+    }
+    st.pos += 1u64
+    let month: u8 = parse_fixed_digits(s, mut st, 2u64)?.to_u8()
+    if st.pos < n && s.byte(st.pos) == 'T' {
+        st.pos += 1u64
+        if !is_scalar_stop_at(s, st.pos, in_sexp) {
+            fail ion_err(.InvalidTimestamp, st.pos, "unexpected trailing character after Month timestamp")
+        }
+        return validate_and_build_timestamp(year, month, 1u8, 0u8, 0u8, 0u8, IonInt.zero(), 0u32, .Month, .Unknown, start)?
+    }
+    if st.pos >= n || s.byte(st.pos) != '-' {
+        fail ion_err(.InvalidTimestamp, st.pos, "expected 'T' or '-' after timestamp month")
+    }
+    st.pos += 1u64
+    let day: u8 = parse_fixed_digits(s, mut st, 2u64)?.to_u8()
+    // Day-precision can end without `T` (e.g. `2024-01-15`), or with `T` (`2024-01-15T`).
+    if is_scalar_stop_at(s, st.pos, in_sexp) {
+        return validate_and_build_timestamp(year, month, day, 0u8, 0u8, 0u8, IonInt.zero(), 0u32, .Day, .Unknown, start)?
+    }
+    if s.byte(st.pos) != 'T' {
+        fail ion_err(.InvalidTimestamp, st.pos, "expected 'T' or delimiter after timestamp date")
+    }
+    st.pos += 1u64
+    if is_scalar_stop_at(s, st.pos, in_sexp) {
+        return validate_and_build_timestamp(year, month, day, 0u8, 0u8, 0u8, IonInt.zero(), 0u32, .Day, .Unknown, start)?
+    }
+    // Hour and minute required after `T` when time follows.
+    let hour: u8 = parse_fixed_digits(s, mut st, 2u64)?.to_u8()
+    if st.pos >= n || s.byte(st.pos) != ':' {
+        fail ion_err(.InvalidTimestamp, st.pos, "expected ':' between timestamp hour and minute")
+    }
+    st.pos += 1u64
+    let minute: u8 = parse_fixed_digits(s, mut st, 2u64)?.to_u8()
+    let precision: TimestampPrecision = .Minute
+    let second: u8 = 0u8
+    let frac_coeff: IonInt = IonInt.zero()
+    let frac_digits: u32 = 0u32
+    if st.pos < n && s.byte(st.pos) == ':' {
+        st.pos += 1u64
+        second = parse_fixed_digits(s, mut st, 2u64)?.to_u8()
+        precision = .Second
+        if st.pos < n && s.byte(st.pos) == '.' {
+            st.pos += 1u64
+            let frac_start: u64 = st.pos
+            while st.pos < n && is_ascii_digit(s.byte(st.pos)) {
+                st.pos += 1u64
+            }
+            let flen: u64 = st.pos - frac_start
+            if flen == 0u64 {
+                fail ion_err(.InvalidTimestamp, frac_start, "trailing '.' in timestamp without fractional digits")
+            }
+            if flen > 10000u64 {
+                fail ion_err(.AllocationLimitExceeded, frac_start, "timestamp fractional precision too large")
+            }
+            frac_digits = flen.to_u32()
+            let frac_str: str = s[frac_start..st.pos].clone()
+            frac_coeff = IonInt.parse_radix(frac_str, 10u32)?
+        }
+    }
+    // Offset is MANDATORY for Minute and Second precision timestamps in Ion 1.0!
+    if st.pos >= n {
+        fail ion_err(.InvalidTimestamp, st.pos, "missing timezone offset in timestamp")
+    }
+    let off_b: u8 = s.byte(st.pos)
+    let offset: TimestampOffset = if off_b == 'Z' {
+        st.pos += 1u64
+        .Known(0)
+    } else if off_b == '+' || off_b == '-' {
+        st.pos += 1u64
+        let oh: u32 = parse_fixed_digits(s, mut st, 2u64)?
+        if st.pos >= n || s.byte(st.pos) != ':' {
+            fail ion_err(.InvalidTimestamp, st.pos, "expected ':' in timestamp offset")
+        }
+        st.pos += 1u64
+        let om: u32 = parse_fixed_digits(s, mut st, 2u64)?
+        if oh > 23u32 || om > 59u32 {
+            fail ion_err(.InvalidTimestamp, start, "timestamp offset hour/minute out of range")
+        }
+        let mins: i32 = (oh * 60u32 + om).to_i32()
+        if off_b == '-' && mins == 0 {
+            .Unknown
+        } else if off_b == '-' {
+            .Known(0 - mins)
+        } else {
+            .Known(mins)
+        }
+    } else {
+        fail ion_err(.InvalidTimestamp, st.pos, "expected 'Z', '+', or '-' for timestamp offset")
+    }
+    if !is_scalar_stop_at(s, st.pos, in_sexp) {
+        fail ion_err(.InvalidTimestamp, st.pos, "unexpected trailing character after timestamp")
+    }
+    validate_and_build_timestamp(
+        year, month, day, hour, minute, second,
+        move frac_coeff, frac_digits, precision, offset, start,
+    )?
+}
+
+/// Read digits (with optional single `_` separators between digits) into `digits_out`,
+/// returning how many digits were consumed. Rejects leading `_`, trailing `_`, and `__`.
+priv fn read_radix_digits(
+    s: str,
+    mut st: TextState,
+    radix: u32,
+    mut digits_out: std.text.Builder,
+) -> u64 fails { Error } {
+    let n: u64 = s.len()
+    let count: u64 = 0u64
+    let prev_underscore: bool = false
+    while st.pos < n {
+        let b: u8 = s.byte(st.pos)
+        if b == '_' {
+            if count == 0u64 || prev_underscore {
+                fail ion_err(.InvalidNumber, st.pos, "misplaced '_' in numeric literal")
+            }
+            prev_underscore = true
+            st.pos += 1u64
+            continue
+        }
+        let valid: bool = if radix == 2u32 {
+            b == '0' || b == '1'
+        } else if radix == 10u32 {
+            is_ascii_digit(b)
+        } else {
+            std.enc.HEX_VALUES[b.to_u64()] < 16u8
+        }
+        if !valid {
+            break
+        }
+        digits_out.push_byte(b)
+        count += 1u64
+        prev_underscore = false
+        st.pos += 1u64
+    }
+    if prev_underscore {
+        fail ion_err(.InvalidNumber, st.pos - 1u64, "trailing '_' in numeric literal")
+    }
+    count
+}
+
+/// Parse a decimal/hex/binary `Int`, `Decimal`, or `Float` starting at `st.pos`.
+priv fn parse_number(s: str, mut st: TextState, in_sexp: bool) -> Value fails { Error } {
+    let start: u64 = st.pos
+    let n: u64 = s.len()
+    let negative: bool = false
+    if st.pos < n && s.byte(st.pos) == '-' {
+        negative = true
+        st.pos += 1u64
+    }
+    if st.pos >= n || !is_ascii_digit(s.byte(st.pos)) {
+        fail ion_err(.InvalidNumber, start, "expected digit in numeric literal")
+    }
+    // Check hex (`0x`/`0X`) and binary (`0b`/`0B`) integers.
+    if s.byte(st.pos) == '0' && st.pos + 1u64 < n {
+        let p: u8 = s.byte(st.pos + 1u64)
+        if p == 'x' || p == 'X' || p == 'b' || p == 'B' {
+            let radix: u32 = if p == 'x' || p == 'X' { 16u32 } else { 2u32 }
+            st.pos += 2u64
+            let buf: std.text.Builder = std.text.Builder.new()
+            if negative {
+                buf.push_byte('-')
+            }
+            let cnt: u64 = read_radix_digits(s, mut st, radix, mut buf)?
+            if cnt == 0u64 {
+                fail ion_err(.InvalidNumber, start, "missing digits after 0x/0b prefix")
+            }
+            if !is_scalar_stop_at(s, st.pos, in_sexp) {
+                fail ion_err(.InvalidNumber, st.pos, "invalid trailing character after hex/binary int")
+            }
+            let num: IonInt = IonInt.parse_radix(buf.finish(), radix)?
+            return .Int(move num)
+        }
+    }
+    // Base-10 integer part: leading zero is only legal if it is the sole integer digit!
+    let int_digits: std.text.Builder = std.text.Builder.new()
+    let first_zero: bool = s.byte(st.pos) == '0'
+    let int_count: u64 = read_radix_digits(s, mut st, 10u32, mut int_digits)?
+    if int_count == 0u64 {
+        fail ion_err(.InvalidNumber, start, "expected base-10 digits")
+    }
+    if first_zero && int_count > 1u64 {
+        fail ion_err(.InvalidNumber, start, "leading zeros are forbidden in Ion numeric literals")
+    }
+    let has_dot: bool = false
+    let frac_digits: std.text.Builder = std.text.Builder.new()
+    let frac_count: u64 = 0u64
+    if st.pos < n && s.byte(st.pos) == '.' {
+        has_dot = true
+        st.pos += 1u64
+        if st.pos < n && is_ascii_digit(s.byte(st.pos)) {
+            frac_count = read_radix_digits(s, mut st, 10u32, mut frac_digits)?
+        } else if st.pos < n && s.byte(st.pos) == '_' {
+            fail ion_err(.InvalidNumber, st.pos, "underscore cannot immediately follow '.'")
+        }
+    }
+    let has_d: bool = false
+    let has_e: bool = false
+    let exp_neg: bool = false
+    let exp_digits: std.text.Builder = std.text.Builder.new()
+    if st.pos < n {
+        let marker: u8 = s.byte(st.pos)
+        if marker == 'd' || marker == 'D' || marker == 'e' || marker == 'E' {
+            if marker == 'd' || marker == 'D' {
+                has_d = true
+            } else {
+                has_e = true
+            }
+            st.pos += 1u64
+            if st.pos < n && (s.byte(st.pos) == '+' || s.byte(st.pos) == '-') {
+                exp_neg = s.byte(st.pos) == '-'
+                st.pos += 1u64
+            }
+            let ecnt: u64 = read_radix_digits(s, mut st, 10u32, mut exp_digits)?
+            if ecnt == 0u64 {
+                fail ion_err(.InvalidNumber, st.pos, "missing exponent digits")
+            }
+        }
+    }
+    if !is_scalar_stop_at(s, st.pos, in_sexp) {
+        fail ion_err(.InvalidNumber, st.pos, "unexpected trailing character in numeric literal")
+    }
+    let int_str: str = int_digits.finish()
+    let frac_str: str = frac_digits.finish()
+    let exp_str: str = exp_digits.finish()
+
+    if has_e {
+        // Float literal: build clean ASCII string without underscores and parse with `std.num.parse_f64`.
+        let fb: std.text.Builder = std.text.Builder.with_capacity(int_str.len() + frac_str.len() + exp_str.len() + 4u64)
+        if negative {
+            fb.push_byte('-')
+        }
+        fb.push_str(int_str)
+        if has_dot && !frac_str.is_empty() {
+            fb.push_byte('.')
+            fb.push_str(frac_str)
+        }
+        fb.push_byte('e')
+        if exp_neg {
+            fb.push_byte('-')
+        }
+        fb.push_str(exp_str)
+        let float_s: str = fb.finish()
+        let parsed: f64 = try {
+            std.num.parse_f64(float_s)?
+        } catch {
+            std.Malformed { .. } => fail ion_err(.InvalidNumber, start, "invalid float literal"),
+        }
+        if negative && parsed == 0.0 && !f64_is_neg_zero(parsed) {
+            return .Float(NEG_ZERO_F64)
+        }
+        return .Float(parsed)
+    }
+
+    if has_dot || has_d {
+        // Exact Decimal literal.
+        let coeff_b: std.text.Builder = std.text.Builder.with_capacity(int_str.len() + frac_str.len())
+        coeff_b.push_str(int_str)
+        coeff_b.push_str(frac_str)
+        let mag: IonInt = IonInt.parse_radix(coeff_b.finish(), 10u32)?
+        let exp_val: i64 = if has_d {
+            let eb: std.text.Builder = std.text.Builder.with_capacity(exp_str.len() + 1u64)
+            if exp_neg {
+                eb.push_byte('-')
+            }
+            eb.push_str(exp_str)
+            let exp_int: IonInt = IonInt.parse_radix(eb.finish(), 10u32)?
+            let .Some(ev) = exp_int.to_i64() else {
+                fail ion_err(.Overflow, start, "decimal exponent overflows i64")
+            }
+            ev
+        } else {
+            0i64
+        }
+        let frac_i64: i64 = frac_count.to_i64()
+        let final_exp: i64 = try {
+            exp_val.checked_sub(frac_i64)?
+        } catch {
+            std.Overflow {} => fail ion_err(.Overflow, start, "decimal exponent underflows i64"),
+        }
+        return .Decimal(Decimal.from_parts(negative, move mag, final_exp))
+    }
+
+    // Integer literal (note: Ion Int does not distinguish `-0` from `0`).
+    let ib: std.text.Builder = std.text.Builder.with_capacity(int_str.len() + 1u64)
+    if negative {
+        ib.push_byte('-')
+    }
+    ib.push_str(int_str)
+    let iv: IonInt = IonInt.parse_radix(ib.finish(), 10u32)?
+    .Int(move iv)
+}
+
+// ---------------------------------------------------------------------------
+// Identifier / SID / IVM helpers
+// ---------------------------------------------------------------------------
+
+/// Scan an unquoted identifier starting at `st.pos` (caller confirmed `is_ident_start_byte`).
+priv fn scan_identifier(s: str, mut st: TextState) -> str {
+    let start: u64 = st.pos
+    let n: u64 = s.len()
+    st.pos += 1u64
+    while st.pos < n && is_ident_part_byte(s.byte(st.pos)) {
+        st.pos += 1u64
+    }
+    s[start..st.pos].clone()
+}
+
+/// If `ident` is a symbol ID (`$<digits>`), parse and return its `u32` SID; else `.None`.
+priv fn parse_sid_token(ident: str, at: u64) -> Option<u32> fails { Error } {
+    let n: u64 = ident.len()
+    if n < 2u64 || ident.byte(0u64) != '$' {
+        return .None
+    }
+    for i in 1u64..n {
+        if !is_ascii_digit(ident.byte(i)) {
+            return .None
+        }
+    }
+    let val: u64 = 0u64
+    for i in 1u64..n {
+        let d: u64 = (ident.byte(i) - '0').to_u64()
+        if val > 0x0FFF_FFFFu64 {
+            fail ion_err(.Overflow, at, "symbol ID overflows u32")
+        }
+        val = val * 10u64 + d
+        if val > 0xFFFF_FFFFu64 {
+            fail ion_err(.Overflow, at, "symbol ID overflows u32")
+        }
+    }
+    .Some(val.to_u32())
+}
+
+/// Check if `ident` matches an IVM (`$ion_<digits>_<digits>`).
+priv fn is_ivm_spelling(ident: str) -> bool {
+    let n: u64 = ident.len()
+    if n < 8u64 || !ident.starts_with(r"$ion_") {
+        return false
+    }
+    resembles_sid_or_ivm(ident)
+}
+
+/// True iff `s` has `::` at `pos`.
+@inline
+priv fn is_double_colon(s: str, pos: u64) -> bool {
+    pos + 2u64 <= s.len() && s.byte(pos) == ':' && s.byte(pos + 1u64) == ':'
+}
+
+// ---------------------------------------------------------------------------
+// Recursive Value, Annotation, and Container Parsers
+// ---------------------------------------------------------------------------
+
+/// Parse a struct field name (short string, long string, quoted symbol, SID, or identifier).
+priv fn parse_struct_field_name(s: str, mut st: TextState) -> str fails { Error } {
+    let start: u64 = st.pos
+    if st.pos >= s.len() {
+        fail ion_err(.UnexpectedEof, start, "expected struct field name")
+    }
+    let b: u8 = s.byte(st.pos)
+    if b == '"' {
+        return parse_short_quoted(s, mut st, '"')?
+    }
+    if b == '\'' {
+        if starts_triple_quote(s, st.pos) {
+            return parse_long_string(s, mut st)?
+        }
+        return parse_short_quoted(s, mut st, '\'')?
+    }
+    if is_ident_start_byte(b) {
+        let ident: str = scan_identifier(s, mut st)
+        if ident == "true" || ident == "false" || ident == "null" || ident == "nan" {
+            fail ion_err(.InvalidSyntax, start, "keyword cannot be used as unquoted struct field name")
+        }
+        if parse_sid_token(ident, start)? is .Some(sid) {
+            return st.symtab.resolve(sid, start)?
+        }
+        text_charge(mut st, ident.len(), start)?
+        return ident
+    }
+    fail ion_err(.InvalidSyntax, start, "invalid struct field name")
+}
+
+/// Parse an unannotated Ion 1.0 value at `depth` (`in_sexp` enables operator symbols).
+priv fn parse_value(s: str, mut st: TextState, depth: u64, in_sexp: bool) -> Value fails { Error } {
+    let n: u64 = s.len()
+    if st.pos >= n {
+        fail ion_err(.UnexpectedEof, st.pos, "expected Ion value")
+    }
+    let start: u64 = st.pos
+    let b: u8 = s.byte(st.pos)
+
+    // Strings & Quoted Symbols
+    if b == '"' {
+        return .String(parse_short_quoted(s, mut st, '"')?)
+    }
+    if b == '\'' {
+        if starts_triple_quote(s, st.pos) {
+            return .String(parse_long_string(s, mut st)?)
+        }
+        return .Symbol(parse_short_quoted(s, mut st, '\'')?)
+    }
+
+    // Containers & Lobs
+    if b == '{' {
+        if st.pos + 1u64 < n && s.byte(st.pos + 1u64) == '{' {
+            return parse_lob(s, mut st)?
+        }
+        if depth >= st.opts.max_depth {
+            fail ion_err(.DepthLimitExceeded, start, "struct nesting exceeded max_depth")
+        }
+        st.pos += 1u64
+        let fields: Vec<(str, Element)> = Vec.new<(str, Element)>()
+        let expect_comma: bool = false
+        while true {
+            skip_ws_and_comments(s, mut st)?
+            if st.pos >= n {
+                fail ion_err(.UnexpectedEof, start, "unterminated struct")
+            }
+            if s.byte(st.pos) == '}' {
+                st.pos += 1u64
+                break
+            }
+            if expect_comma {
+                if s.byte(st.pos) != ',' {
+                    fail ion_err(.InvalidSyntax, st.pos, "expected ',' or '}' in struct")
+                }
+                st.pos += 1u64
+                skip_ws_and_comments(s, mut st)?
+                if st.pos >= n {
+                    fail ion_err(.UnexpectedEof, start, "unterminated struct after ','")
+                }
+                if s.byte(st.pos) == '}' {
+                    st.pos += 1u64
+                    break
+                }
+            }
+            let fname: str = parse_struct_field_name(s, mut st)?
+            skip_ws_and_comments(s, mut st)?
+            if st.pos >= n || s.byte(st.pos) != ':' {
+                fail ion_err(.InvalidSyntax, st.pos, "expected ':' after struct field name")
+            }
+            // Note: `::` directly after field name without value would fail when parsing value,
+            // which is right since `{a::1}` is invalid struct syntax.
+            st.pos += 1u64
+            let fval: Element = parse_element(s, mut st, depth + 1u64, false)?
+            text_charge(mut st, 16u64, start)?
+            fields.push((move fname, move fval))
+            expect_comma = true
+        }
+        return .Struct(move fields)
+    }
+
+    if b == '[' {
+        if depth >= st.opts.max_depth {
+            fail ion_err(.DepthLimitExceeded, start, "list nesting exceeded max_depth")
+        }
+        st.pos += 1u64
+        let items: Vec<Element> = Vec.new<Element>()
+        let expect_comma: bool = false
+        while true {
+            skip_ws_and_comments(s, mut st)?
+            if st.pos >= n {
+                fail ion_err(.UnexpectedEof, start, "unterminated list")
+            }
+            if s.byte(st.pos) == ']' {
+                st.pos += 1u64
+                break
+            }
+            if expect_comma {
+                if s.byte(st.pos) != ',' {
+                    fail ion_err(.InvalidSyntax, st.pos, "expected ',' or ']' in list")
+                }
+                st.pos += 1u64
+                skip_ws_and_comments(s, mut st)?
+                if st.pos >= n {
+                    fail ion_err(.UnexpectedEof, start, "unterminated list after ','")
+                }
+                if s.byte(st.pos) == ']' {
+                    st.pos += 1u64
+                    break
+                }
+            }
+            let item: Element = parse_element(s, mut st, depth + 1u64, false)?
+            text_charge(mut st, 16u64, start)?
+            items.push(move item)
+            expect_comma = true
+        }
+        return .List(move items)
+    }
+
+    if b == '(' {
+        if depth >= st.opts.max_depth {
+            fail ion_err(.DepthLimitExceeded, start, "s-expression nesting exceeded max_depth")
+        }
+        st.pos += 1u64
+        let items: Vec<Element> = Vec.new<Element>()
+        while true {
+            skip_ws_and_comments(s, mut st)?
+            if st.pos >= n {
+                fail ion_err(.UnexpectedEof, start, "unterminated s-expression")
+            }
+            if s.byte(st.pos) == ')' {
+                st.pos += 1u64
+                break
+            }
+            let item: Element = parse_element(s, mut st, depth + 1u64, true)?
+            text_charge(mut st, 16u64, start)?
+            items.push(move item)
+        }
+        return .SExp(move items)
+    }
+
+    // `+inf` or S-exp operator starting with `+`
+    if b == '+' {
+        if st.pos + 4u64 <= n
+            && s.byte(st.pos + 1u64) == 'i'
+            && s.byte(st.pos + 2u64) == 'n'
+            && s.byte(st.pos + 3u64) == 'f'
+            && is_scalar_stop_at(s, st.pos + 4u64, in_sexp)
+        {
+            st.pos += 4u64
+            return .Float(std.f64.INFINITY)
+        }
+        if in_sexp {
+            return parse_operator_symbol(s, mut st)?
+        }
+        fail ion_err(.InvalidSyntax, start, "unexpected '+' outside '+inf' or s-expression")
+    }
+
+    // `-inf`, negative number, or S-exp operator starting with `-`
+    if b == '-' {
+        if st.pos + 1u64 < n && is_ascii_digit(s.byte(st.pos + 1u64)) {
+            return parse_number(s, mut st, in_sexp)?
+        }
+        if st.pos + 4u64 <= n
+            && s.byte(st.pos + 1u64) == 'i'
+            && s.byte(st.pos + 2u64) == 'n'
+            && s.byte(st.pos + 3u64) == 'f'
+            && is_scalar_stop_at(s, st.pos + 4u64, in_sexp)
+        {
+            st.pos += 4u64
+            return .Float(std.f64.NEG_INFINITY)
+        }
+        if in_sexp {
+            return parse_operator_symbol(s, mut st)?
+        }
+        fail ion_err(.InvalidSyntax, start, "unexpected '-'")
+    }
+
+    // Numbers & Timestamps
+    if is_ascii_digit(b) {
+        if looks_like_timestamp(s, st.pos) {
+            return .Timestamp(parse_timestamp(s, mut st, in_sexp)?)
+        }
+        return parse_number(s, mut st, in_sexp)?
+    }
+
+    // S-exp operator symbols (note: comments `//` and `/*` are handled before this, and stop an operator run)
+    if in_sexp && is_operator_byte(b) {
+        return parse_operator_symbol(s, mut st)?
+    }
+
+    // Identifiers, Keywords (`null`, `null.<type>`, `true`, `false`, `nan`), and SIDs (`$N`)
+    if is_ident_start_byte(b) {
+        let ident: str = scan_identifier(s, mut st)
+        if ident == "true" {
+            if !is_scalar_stop_at(s, st.pos, in_sexp) {
+                fail ion_err(.InvalidSyntax, st.pos, "unexpected character after 'true'")
+            }
+            return .Bool(true)
+        }
+        if ident == "false" {
+            if !is_scalar_stop_at(s, st.pos, in_sexp) {
+                fail ion_err(.InvalidSyntax, st.pos, "unexpected character after 'false'")
+            }
+            return .Bool(false)
+        }
+        if ident == "nan" {
+            if !is_scalar_stop_at(s, st.pos, in_sexp) {
+                fail ion_err(.InvalidSyntax, st.pos, "unexpected character after 'nan'")
+            }
+            return .Float(std.f64.NAN)
+        }
+        if ident == "null" {
+            if st.pos < n && s.byte(st.pos) == '.' {
+                let dot_pos: u64 = st.pos
+                st.pos += 1u64
+                let type_start: u64 = st.pos
+                while st.pos < n && (s.byte(st.pos) >= 'a' && s.byte(st.pos) <= 'z') {
+                    st.pos += 1u64
+                }
+                let suffix: str = s[type_start..st.pos].clone()
+                if suffix.is_empty() && in_sexp {
+                    // In S-exp, `(null.)` is `null` followed by operator `.`.
+                    st.pos = dot_pos
+                    return .Null(.Null)
+                }
+                let .Some(ty) = IonType.from_null_suffix(suffix) else {
+                    fail ion_err(.InvalidSyntax, type_start, "unknown typed null suffix after 'null.'")
+                }
+                if !is_scalar_stop_at(s, st.pos, in_sexp) {
+                    fail ion_err(.InvalidSyntax, st.pos, "unexpected character after typed null")
+                }
+                return .Null(ty)
+            }
+            if !is_scalar_stop_at(s, st.pos, in_sexp) {
+                fail ion_err(.InvalidSyntax, st.pos, "unexpected character after 'null'")
+            }
+            return .Null(.Null)
+        }
+        if parse_sid_token(ident, start)? is .Some(sid) {
+            let resolved: str = st.symtab.resolve(sid, start)?
+            return .Symbol(move resolved)
+        }
+        text_charge(mut st, ident.len(), start)?
+        return .Symbol(move ident)
+    }
+
+    fail ion_err(.InvalidSyntax, start, "unexpected token while parsing Ion value")
+}
+
+/// Scan a maximal run of S-expression operator characters, stopping before `//` or `/*`.
+priv fn parse_operator_symbol(s: str, mut st: TextState) -> Value fails { Error } {
+    let start: u64 = st.pos
+    let n: u64 = s.len()
+    while st.pos < n && is_operator_byte(s.byte(st.pos)) {
+        if s.byte(st.pos) == '/' && st.pos + 1u64 < n {
+            let nx: u8 = s.byte(st.pos + 1u64)
+            if nx == '/' || nx == '*' {
+                break
+            }
+        }
+        st.pos += 1u64
+    }
+    if st.pos == start {
+        fail ion_err(.InvalidSyntax, start, "empty operator symbol")
+    }
+    let op: str = s[start..st.pos].clone()
+    text_charge(mut st, op.len(), start)?
+    .Symbol(move op)
+}
+
+/// Parse an Ion 1.0 element (zero or more `ann::` annotations followed by a `Value`).
+priv fn parse_element(s: str, mut st: TextState, depth: u64, in_sexp: bool) -> Element fails { Error } {
+    let anns: Vec<str> = Vec.new<str>()
+    let n: u64 = s.len()
+    while true {
+        skip_ws_and_comments(s, mut st)?
+        if st.pos >= n {
+            if !anns.is_empty() {
+                fail ion_err(.InvalidAnnotation, st.pos, "annotation without following value")
+            }
+            fail ion_err(.UnexpectedEof, st.pos, "unexpected EOF expecting Ion value")
+        }
+        let tok_start: u64 = st.pos
+        let b: u8 = s.byte(st.pos)
+        if b == '\'' && !starts_triple_quote(s, st.pos) {
+            let sym: str = parse_short_quoted(s, mut st, '\'')?
+            let after_sym: u64 = st.pos
+            skip_ws_and_comments(s, mut st)?
+            if is_double_colon(s, st.pos) {
+                st.pos += 2u64
+                anns.push(move sym)
+                continue
+            }
+            st.pos = after_sym
+            return Element.annotated(move anns, .Symbol(move sym))
+        }
+        if is_ident_start_byte(b) {
+            let ident: str = scan_identifier(s, mut st)
+            skip_ws_and_comments(s, mut st)?
+            if is_double_colon(s, st.pos) {
+                if ident == "true" || ident == "false" || ident == "null" || ident == "nan" {
+                    fail ion_err(.InvalidAnnotation, tok_start, "keyword cannot be used as unquoted annotation")
+                }
+                let ann_text: str = if parse_sid_token(ident, tok_start)? is .Some(sid) {
+                    st.symtab.resolve(sid, tok_start)?
+                } else {
+                    text_charge(mut st, ident.len(), tok_start)?
+                    ident
+                }
+                st.pos += 2u64
+                anns.push(move ann_text)
+                continue
+            }
+            // Not an annotation: rewind and let `parse_value` parse keyword/typed-null/SID/symbol.
+            st.pos = tok_start
+            break
+        }
+        break
+    }
+    let val: Value = parse_value(s, mut st, depth, in_sexp)?
+    Element.annotated(move anns, move val)
+}
+
+/// Read all application elements from an Ion 1.0 text stream with explicit `ReadOptions`.
+///
+/// Automatically handles UTF-8 BOM, top-level `$ion_1_0` IVM resets, and top-level
+/// `$ion_symbol_table::{ ... }` local symbol table definitions (including `imports: $ion_symbol_table`).
+pub fn read_text_with(s: str, opts: ReadOptions) -> Vec<Element> fails { Error } {
+    let st: TextState = TextState {
+        pos: 0u64,
+        alloc_bytes: 0u64,
+        opts,
+        symtab: SymbolTable.new(),
+    }
+    let n: u64 = s.len()
+    // Skip optional UTF-8 BOM (`0xEF 0xBB 0xBF`) at start of stream.
+    if n >= 3u64 && s.byte(0u64) == 0xEFu8 && s.byte(1u64) == 0xBBu8 && s.byte(2u64) == 0xBFu8 {
+        st.pos = 3u64
+    }
+    let out: Vec<Element> = Vec.new<Element>()
+    let max_syms: u64 = opts.max_allocation_bytes / 16u64
+    while true {
+        skip_ws_and_comments(s, mut st)?
+        if st.pos >= n {
+            break
+        }
+        let item_start: u64 = st.pos
+        // Check for unannotated top-level IVM (`$ion_M_N`) before `parse_element`.
+        if s.byte(st.pos) == '$' {
+            let ident: str = scan_identifier(s, mut st)
+            let after_ident: u64 = st.pos
+            skip_ws_and_comments(s, mut st)?
+            if !is_double_colon(s, st.pos) && is_ivm_spelling(ident) {
+                if ident == r"$ion_1_0" {
+                    st.pos = after_ident
+                    st.symtab.reset()
+                    continue
+                }
+                fail ion_err(.InvalidIvm, item_start, r"unsupported Ion version marker (only $ion_1_0 is supported)")
+            }
+            st.pos = item_start
+        }
+        let elem: Element = parse_element(s, mut st, 0u64, false)?
+        // Top-level struct whose first annotation is `$ion_symbol_table` is a Local Symbol Table.
+        let is_lst: bool = !elem.annotations.is_empty()
+            && elem.annotations[0u64] == r"$ion_symbol_table"
+            && (elem.value is .Struct(_))
+        if is_lst {
+            match elem.value {
+                .Struct(fields) => st.symtab.apply_lst_struct(fields.view_of(), item_start, max_syms)?,
+                _ => {},
+            }
+            continue
+        }
+        // Unannotated top-level symbol `$ion_1_0` (e.g. `'$ion_1_0'` or `$2`) is a no-op per Ion 1.0 spec.
+        if elem.annotations.is_empty() && (elem.value is .Symbol(sym_s) && sym_s == r"$ion_1_0") {
+            continue
+        }
+        out.push(move elem)
+    }
+    out
+}
+
+/// Read all application elements from an Ion 1.0 text stream with default `ReadOptions`.
+pub fn read_text(s: str) -> Vec<Element> fails { Error } {
+    read_text_with(s, ReadOptions.default())?
+}

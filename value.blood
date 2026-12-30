@@ -1,0 +1,599 @@
+/// Complete Amazon Ion 1.0 data model: all 13 `IonType`s, `Value`, `Element` with arbitrary
+/// annotations, exact Ion structural equivalence (`ion_eq`), and canonical total ordering (`ion_cmp`).
+namespace ion
+
+/// All 13 data types of the Amazon Ion 1.0 specification.
+@derive(Copy, Eq, Show)
+pub enum IonType {
+    Null,
+    Bool,
+    Int,
+    Float,
+    Decimal,
+    Timestamp,
+    String,
+    Symbol,
+    Blob,
+    Clob,
+    Struct,
+    List,
+    SExp,
+}
+
+/// Canonical numeric rank `0..=12` of an `IonType` for total ordering.
+@inline
+pub fn IonType.rank(t: IonType) -> u8 {
+    match t {
+        .Null => 0u8,
+        .Bool => 1u8,
+        .Int => 2u8,
+        .Float => 3u8,
+        .Decimal => 4u8,
+        .Timestamp => 5u8,
+        .Symbol => 6u8,
+        .String => 7u8,
+        .Clob => 8u8,
+        .Blob => 9u8,
+        .List => 10u8,
+        .SExp => 11u8,
+        .Struct => 12u8,
+    }
+}
+
+/// Ion 1.0 typed-null keyword suffix (e.g. `"int"` for `null.int`).
+pub fn IonType.type_name(t: IonType) -> str {
+    match t {
+        .Null => "null",
+        .Bool => "bool",
+        .Int => "int",
+        .Float => "float",
+        .Decimal => "decimal",
+        .Timestamp => "timestamp",
+        .String => "string",
+        .Symbol => "symbol",
+        .Blob => "blob",
+        .Clob => "clob",
+        .Struct => "struct",
+        .List => "list",
+        .SExp => "sexp",
+    }
+}
+
+/// Parse the suffix after `null.` into its `IonType`, or `.None` if unrecognized.
+pub fn IonType.from_null_suffix(s: str) -> Option<IonType> {
+    if s == "null" { return .Some(.Null) }
+    if s == "bool" { return .Some(.Bool) }
+    if s == "int" { return .Some(.Int) }
+    if s == "float" { return .Some(.Float) }
+    if s == "decimal" { return .Some(.Decimal) }
+    if s == "timestamp" { return .Some(.Timestamp) }
+    if s == "string" { return .Some(.String) }
+    if s == "symbol" { return .Some(.Symbol) }
+    if s == "blob" { return .Some(.Blob) }
+    if s == "clob" { return .Some(.Clob) }
+    if s == "struct" { return .Some(.Struct) }
+    if s == "list" { return .Some(.List) }
+    if s == "sexp" { return .Some(.SExp) }
+    .None
+}
+
+/// Ion 1.0 value covering all 13 Ion types (including all 13 typed nulls via `Null(IonType)`).
+pub enum Value {
+    Null(IonType),
+    Bool(bool),
+    Int(IonInt),
+    Float(f64),
+    Decimal(Decimal),
+    Timestamp(Timestamp),
+    String(str),
+    Symbol(str),
+    Blob(Vec<u8>),
+    Clob(Vec<u8>),
+    Struct(Vec<(str, Element)>),
+    List(Vec<Element>),
+    SExp(Vec<Element>),
+}
+
+/// An Ion 1.0 element: an ordered sequence of annotations paired with a `Value`.
+pub struct Element {
+    pub annotations: Vec<str>,
+    pub value: Value,
+}
+
+// ---------------------------------------------------------------------------
+// IEEE-754 float helpers for Ion equivalence and ordering
+// ---------------------------------------------------------------------------
+
+/// IEEE-754 negative zero (`-0e0`).
+pub const NEG_ZERO_F64: f64 = std.f64.from_bits(0x8000_0000_0000_0000u64)
+
+/// True iff `f` is IEEE-754 NaN.
+@inline
+pub fn f64_is_nan(f: f64) -> bool {
+    std.f64.is_nan(f)
+}
+
+/// True iff `f` is `+inf` or `-inf`.
+@inline
+pub fn f64_is_infinite(f: f64) -> bool {
+    std.f64.is_infinite(f)
+}
+
+/// True iff `f` has its IEEE-754 sign bit set (`-0e0`, negative finite, `-inf`, `-nan`).
+@inline
+pub fn f64_is_sign_negative(f: f64) -> bool {
+    (f.to_bits() >> 63u64) != 0u64
+}
+
+/// True iff `f` is IEEE-754 negative zero (`-0e0`).
+@inline
+pub fn f64_is_neg_zero(f: f64) -> bool {
+    f.to_bits() == 0x8000_0000_0000_0000u64
+}
+
+/// Strict Ion 1.0 float equivalence:
+/// - All `NaN` values are Ion-equivalent to each other.
+/// - `-0e0` and `0e0` are NOT Ion-equivalent.
+/// - All other values compare by IEEE-754 value (`+inf == +inf`, `-inf == -inf`).
+@inline
+pub fn ion_eq_f64(a: f64, b: f64) -> bool {
+    if f64_is_nan(a) {
+        return f64_is_nan(b)
+    }
+    if f64_is_nan(b) {
+        return false
+    }
+    if a == 0.0 && b == 0.0 {
+        return a.to_bits() == b.to_bits()
+    }
+    a == b
+}
+
+/// Canonical total order for Ion 1.0 floats consistent with `ion_eq_f64`:
+/// `NaN < -inf < finite negatives < -0e0 < +0e0 < finite positives < +inf`.
+pub fn ion_cmp_f64(a: f64, b: f64) -> Ordering {
+    let an: bool = f64_is_nan(a)
+    let bn: bool = f64_is_nan(b)
+    if an && bn { return .Equal }
+    if an { return .Less }
+    if bn { return .Greater }
+    if a == 0.0 && b == 0.0 {
+        let sa: bool = f64_is_neg_zero(a)
+        let sb: bool = f64_is_neg_zero(b)
+        if sa == sb { return .Equal }
+        return if sa { .Less } else { .Greater }
+    }
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+// ---------------------------------------------------------------------------
+// Constructors & Accessors
+// ---------------------------------------------------------------------------
+
+/// The `IonType` of `v` (for `Null(ty)`, returns `ty`).
+pub fn Value.ion_type(v: Value) -> IonType {
+    match v {
+        .Null(ty) => ty,
+        .Bool(_) => .Bool,
+        .Int(_) => .Int,
+        .Float(_) => .Float,
+        .Decimal(_) => .Decimal,
+        .Timestamp(_) => .Timestamp,
+        .String(_) => .String,
+        .Symbol(_) => .Symbol,
+        .Blob(_) => .Blob,
+        .Clob(_) => .Clob,
+        .Struct(_) => .Struct,
+        .List(_) => .List,
+        .SExp(_) => .SExp,
+    }
+}
+
+/// True iff `v` is any Ion null (`null` or `null.<type>`).
+@inline
+pub fn Value.is_null(v: Value) -> bool {
+    v is .Null(_)
+}
+
+/// Construct an unannotated `Element`.
+@inline
+pub fn Element.new(move value: Value) -> Element {
+    Element { annotations: Vec.new<str>(), value: move value }
+}
+
+/// Construct an `Element` with the given annotations and value.
+@inline
+pub fn Element.annotated(move annotations: Vec<str>, move value: Value) -> Element {
+    Element { annotations: move annotations, value: move value }
+}
+
+/// Append one annotation to `e` and return it.
+pub fn Element.with_annotation(move e: Element, move ann: str) -> Element {
+    let Element { annotations, value } = move e
+    annotations.push(move ann)
+    Element { annotations: move annotations, value: move value }
+}
+
+/// Return the `IonType` of `e`.
+@inline
+pub fn Element.ion_type(e: Element) -> IonType {
+    e.value.ion_type()
+}
+
+/// True iff `e`'s value is any typed or untyped null.
+@inline
+pub fn Element.is_null(e: Element) -> bool {
+    e.value.is_null()
+}
+
+/// True iff `e` carries one or more annotations.
+@inline
+pub fn Element.has_annotations(e: Element) -> bool {
+    !e.annotations.is_empty()
+}
+
+/// Typed convenience constructors.
+@inline pub fn Element.null(ty: IonType) -> Element { Element.new(.Null(ty)) }
+@inline pub fn Element.bool(v: bool) -> Element { Element.new(.Bool(v)) }
+@inline pub fn Element.int(v: i64) -> Element { Element.new(.Int(IonInt.from_i64(v))) }
+@inline pub fn Element.ion_int(move v: IonInt) -> Element { Element.new(.Int(move v)) }
+@inline pub fn Element.float(v: f64) -> Element { Element.new(.Float(v)) }
+@inline pub fn Element.decimal(move d: Decimal) -> Element { Element.new(.Decimal(move d)) }
+@inline pub fn Element.timestamp(move ts: Timestamp) -> Element { Element.new(.Timestamp(move ts)) }
+@inline pub fn Element.string(move s: str) -> Element { Element.new(.String(move s)) }
+@inline pub fn Element.symbol(move s: str) -> Element { Element.new(.Symbol(move s)) }
+@inline pub fn Element.blob(move b: Vec<u8>) -> Element { Element.new(.Blob(move b)) }
+@inline pub fn Element.clob(move c: Vec<u8>) -> Element { Element.new(.Clob(move c)) }
+@inline pub fn Element.list(move items: Vec<Element>) -> Element { Element.new(.List(move items)) }
+@inline pub fn Element.sexp(move items: Vec<Element>) -> Element { Element.new(.SExp(move items)) }
+@inline pub fn Element.struct_val(move fields: Vec<(str, Element)>) -> Element { Element.new(.Struct(move fields)) }
+
+/// Extract `bool` if `e` is `.Bool`.
+pub fn Element.as_bool(e: Element) -> Option<bool> {
+    match e.value {
+        .Bool(b) => .Some(b),
+        _ => .None,
+    }
+}
+
+/// Extract `i64` if `e` is `.Int` and fits in `i64`.
+pub fn Element.as_i64(e: Element) -> Option<i64> {
+    match e.value {
+        .Int(n) => n.to_i64(),
+        _ => .None,
+    }
+}
+
+/// Extract cloned `IonInt` if `e` is `.Int`.
+pub fn Element.as_ion_int(e: Element) -> Option<IonInt> {
+    match e.value {
+        .Int(n) => .Some(n.clone()),
+        _ => .None,
+    }
+}
+
+/// Extract `f64` if `e` is `.Float`.
+pub fn Element.as_f64(e: Element) -> Option<f64> {
+    match e.value {
+        .Float(f) => .Some(f),
+        _ => .None,
+    }
+}
+
+/// Extract cloned `Decimal` if `e` is `.Decimal`.
+pub fn Element.as_decimal(e: Element) -> Option<Decimal> {
+    match e.value {
+        .Decimal(d) => .Some(d.clone()),
+        _ => .None,
+    }
+}
+
+/// Extract cloned `Timestamp` if `e` is `.Timestamp`.
+pub fn Element.as_timestamp(e: Element) -> Option<Timestamp> {
+    match e.value {
+        .Timestamp(ts) => .Some(ts.clone()),
+        _ => .None,
+    }
+}
+
+/// Extract cloned `str` if `e` is `.String`.
+pub fn Element.as_str(e: Element) -> Option<str> {
+    match e.value {
+        .String(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+/// Extract cloned symbol text if `e` is `.Symbol`.
+pub fn Element.as_symbol(e: Element) -> Option<str> {
+    match e.value {
+        .Symbol(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+/// Extract cloned bytes if `e` is `.Blob` or `.Clob`.
+pub fn Element.as_bytes(e: Element) -> Option<Vec<u8>> {
+    match e.value {
+        .Blob(b) => .Some(b.clone()),
+        .Clob(c) => .Some(c.clone()),
+        _ => .None,
+    }
+}
+
+/// Look up the first field with name `key` in a `.Struct` element, returning a cloned `Element`.
+pub fn Element.get_field(e: Element, key: str) -> Option<Element> {
+    match e.value {
+        .Struct(fields) => {
+            for pair in fields {
+                if pair.0 == key {
+                    return .Some(pair.1.clone())
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Return all field values matching `key` in a `.Struct` element (preserving order for duplicate keys).
+pub fn Element.get_fields(e: Element, key: str) -> Vec<Element> {
+    let out: Vec<Element> = Vec.new<Element>()
+    match e.value {
+        .Struct(fields) => {
+            for pair in fields {
+                if pair.0 == key {
+                    out.push(pair.1.clone())
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Ion 1.0 Structural Equivalence (`ion_eq`) and Total Ordering (`ion_cmp`)
+// ---------------------------------------------------------------------------
+
+/// Compare two byte slices lexicographically.
+priv fn cmp_bytes(a: [u8], b: [u8]) -> Ordering {
+    let min_len: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..min_len {
+        if a[i] != b[i] {
+            return if a[i] < b[i] { .Less } else { .Greater }
+        }
+    }
+    a.len().cmp(b.len())
+}
+
+/// Compare two UTF-8 strings lexicographically by byte/UTF-8 order.
+priv fn cmp_str(a: str, b: str) -> Ordering {
+    let min_len: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..min_len {
+        let ba: u8 = a.byte(i)
+        let bb: u8 = b.byte(i)
+        if ba != bb {
+            return if ba < bb { .Less } else { .Greater }
+        }
+    }
+    a.len().cmp(b.len())
+}
+
+/// Compare two annotation lists lexicographically.
+priv fn cmp_annotations(a: [str], b: [str]) -> Ordering {
+    let min_len: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..min_len {
+        let c: Ordering = cmp_str(a[i], b[i])
+        if !(c is .Equal) {
+            return c
+        }
+    }
+    a.len().cmp(b.len())
+}
+
+/// Compare two element sequences lexicographically using `Element.ion_cmp`.
+priv fn cmp_elements(a: [Element], b: [Element]) -> Ordering {
+    let min_len: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..min_len {
+        let c: Ordering = Element.ion_cmp(a[i], b[i])
+        if !(c is .Equal) {
+            return c
+        }
+    }
+    a.len().cmp(b.len())
+}
+
+/// Compare two struct fields `(name, Element)` canonically.
+priv fn cmp_field(a: (str, Element), b: (str, Element)) -> Ordering {
+    let kc: Ordering = cmp_str(a.0, b.0)
+    if !(kc is .Equal) {
+        return kc
+    }
+    Element.ion_cmp(a.1, b.1)
+}
+
+/// Sort indices `0..fields.len()` into canonical Ion field order (O(N log N) merge/sort via `Vec.sort_by`).
+priv fn sorted_field_indices(fields: [(str, Element)]) -> Vec<u64> {
+    let n: u64 = fields.len()
+    let idxs: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        idxs.push(i)
+    }
+    idxs.sort_by { (ia: u64, ib: u64) -> Ordering => cmp_field(fields[ia], fields[ib]) }
+    idxs
+}
+
+/// Compare two structs as unordered multisets of `(name, Element)` pairs.
+priv fn cmp_structs(a: [(str, Element)], b: [(str, Element)]) -> Ordering {
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    if na == 0u64 && nb == 0u64 {
+        return .Equal
+    }
+    let ia: Vec<u64> = sorted_field_indices(a)
+    let ib: Vec<u64> = sorted_field_indices(b)
+    let min_len: u64 = if na < nb { na } else { nb }
+    for k in 0u64..min_len {
+        let c: Ordering = cmp_field(a[ia[k]], b[ib[k]])
+        if !(c is .Equal) {
+            return c
+        }
+    }
+    na.cmp(nb)
+}
+
+/// Unordered multiset equality for two Ion structs (handles duplicate field names and arbitrary order).
+priv fn eq_structs(a: [(str, Element)], b: [(str, Element)]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    if n == 0u64 {
+        return true
+    }
+    if n <= 16u64 {
+        // Fast small-struct path: linear matching without sorting allocations.
+        let used: Vec<bool> = Vec.filled<bool>(n, false)
+        for i in 0u64..n {
+            let found: bool = for j in 0u64..n {
+                if !used[j] && a[i].0 == b[j].0 && Element.ion_eq(a[i].1, b[j].1) {
+                    used[j] = true
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                return false
+            }
+        }
+        return true
+    }
+    let ia: Vec<u64> = sorted_field_indices(a)
+    let ib: Vec<u64> = sorted_field_indices(b)
+    for k in 0u64..n {
+        if a[ia[k]].0 != b[ib[k]].0 || !Element.ion_eq(a[ia[k]].1, b[ib[k]].1) {
+            return false
+        }
+    }
+    true
+}
+
+/// Canonical total order for `Value` consistent with `Value.ion_eq`.
+pub fn Value.ion_cmp(a: Value, b: Value) -> Ordering {
+    let ta: u8 = a.ion_type().rank()
+    let tb: u8 = b.ion_type().rank()
+    if ta != tb {
+        return ta.cmp(tb)
+    }
+    // Same IonType: typed null sorts before non-null values of the same IonType.
+    let an: bool = a.is_null()
+    let bn: bool = b.is_null()
+    if an && bn { return .Equal }
+    if an { return .Less }
+    if bn { return .Greater }
+    match (a, b) {
+        (.Bool(x), .Bool(y)) => {
+            if x == y { .Equal } else if !x { .Less } else { .Greater }
+        },
+        (.Int(x), .Int(y)) => x.cmp(y),
+        (.Float(x), .Float(y)) => ion_cmp_f64(x, y),
+        (.Decimal(x), .Decimal(y)) => Decimal.ion_cmp(x, y),
+        (.Timestamp(x), .Timestamp(y)) => Timestamp.ion_cmp(x, y),
+        (.Symbol(x), .Symbol(y)) => cmp_str(x, y),
+        (.String(x), .String(y)) => cmp_str(x, y),
+        (.Clob(x), .Clob(y)) => cmp_bytes(x.view_of(), y.view_of()),
+        (.Blob(x), .Blob(y)) => cmp_bytes(x.view_of(), y.view_of()),
+        (.List(x), .List(y)) => cmp_elements(x.view_of(), y.view_of()),
+        (.SExp(x), .SExp(y)) => cmp_elements(x.view_of(), y.view_of()),
+        (.Struct(x), .Struct(y)) => cmp_structs(x.view_of(), y.view_of()),
+        _ => .Equal,
+    }
+}
+
+/// Canonical total order for `Element` consistent with `Element.ion_eq`.
+pub fn Element.ion_cmp(a: Element, b: Element) -> Ordering {
+    let vc: Ordering = Value.ion_cmp(a.value, b.value)
+    if !(vc is .Equal) {
+        return vc
+    }
+    cmp_annotations(a.annotations.view_of(), b.annotations.view_of())
+}
+
+/// Strict Ion 1.0 structural equivalence for `Value`:
+/// - Typed nulls match only identical `IonType` (`null.int != null.string`).
+/// - Floats: `NaN == NaN`, `-0e0 != 0e0`.
+/// - Decimals: exact sign/coefficient/exponent (`0d0 != 0.0 != -0d0`).
+/// - Timestamps: exact instant, precision, offset, and fractional digits.
+/// - Structs: unordered multiset equality (preserves duplicate field multiplicity).
+pub fn Value.ion_eq(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (.Null(ta), .Null(tb)) => ta == tb,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Int(x), .Int(y)) => x == y,
+        (.Float(x), .Float(y)) => ion_eq_f64(x, y),
+        (.Decimal(x), .Decimal(y)) => Decimal.ion_eq(x, y),
+        (.Timestamp(x), .Timestamp(y)) => Timestamp.ion_eq(x, y),
+        (.String(x), .String(y)) => x == y,
+        (.Symbol(x), .Symbol(y)) => x == y,
+        (.Blob(x), .Blob(y)) => std.bytes.eq(x.view_of(), y.view_of()),
+        (.Clob(x), .Clob(y)) => std.bytes.eq(x.view_of(), y.view_of()),
+        (.List(x), .List(y)) => {
+            if x.len() != y.len() { return false }
+            for i in 0u64..x.len() {
+                if !Element.ion_eq(x[i], y[i]) { return false }
+            }
+            true
+        },
+        (.SExp(x), .SExp(y)) => {
+            if x.len() != y.len() { return false }
+            for i in 0u64..x.len() {
+                if !Element.ion_eq(x[i], y[i]) { return false }
+            }
+            true
+        },
+        (.Struct(x), .Struct(y)) => eq_structs(x.view_of(), y.view_of()),
+        _ => false,
+    }
+}
+
+/// Strict Ion 1.0 structural equivalence for `Element` (ordered annotations + `Value.ion_eq`).
+pub fn Element.ion_eq(a: Element, b: Element) -> bool {
+    if a.annotations.len() != b.annotations.len() {
+        return false
+    }
+    for i in 0u64..a.annotations.len() {
+        if a.annotations[i] != b.annotations[i] {
+            return false
+        }
+    }
+    Value.ion_eq(a.value, b.value)
+}
+
+/// Strict Ion 1.0 equivalence for two top-level Ion streams.
+pub fn ion_eq_stream(a: [Element], b: [Element]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if !Element.ion_eq(a[i], b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+impl std.Eq for Value {
+    @inline
+    fn eq(a: Self, b: Self) -> bool {
+        Value.ion_eq(a, b)
+    }
+}
+
+impl std.Eq for Element {
+    @inline
+    fn eq(a: Self, b: Self) -> bool {
+        Element.ion_eq(a, b)
+    }
+}

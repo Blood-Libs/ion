@@ -1,0 +1,8 @@
+/// Pure Blood Amazon Ion 1.0 text and binary serialization format, symbol tables, exact Decimal/Timestamp types, and JSON downconverter.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, 100% freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "ion"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

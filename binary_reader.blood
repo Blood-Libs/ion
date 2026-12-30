@@ -1,0 +1,683 @@
+/// Strict Amazon Ion 1.0 Binary Reader (`read_binary`, `read_binary_with`).
+///
+/// Implements the complete Ion 1.0 binary wire format: IVM (`0xE0 0x01 0x00 0xEA`), NOP pads,
+/// type descriptors `T (4-bit) | L (4-bit)` (`0x0..0xE`, `L=14` VarUInt length, `L=15` typed null),
+/// VarUInt/VarInt, unsigned & sign-magnitude big-endian Int, IEEE-754 f32/f64/0B floats, exact
+/// Decimals with `-0d*`, UTC-localized Timestamps of all precisions, UTF-8 Strings, Symbol SIDs,
+/// Blobs, Clobs, Structs (including sorted `L=1` structs), Lists, S-Expressions, Annotation Wrappers,
+/// automatic Local Symbol Table extraction/appends/IVM resets, and anti-DoS depth/allocation limits.
+namespace ion
+
+/// Exact Ion 1.0 Binary Version Marker (`0xE0 0x01 0x00 0xEA`).
+pub const ION_1_0_IVM: [u8; 4] = [0xE0u8, 0x01u8, 0x00u8, 0xEAu8]
+
+/// Binary type codes (high nibble of the type descriptor byte).
+priv const TC_NULL_NOP: u8 = 0u8
+priv const TC_BOOL: u8 = 1u8
+priv const TC_POS_INT: u8 = 2u8
+priv const TC_NEG_INT: u8 = 3u8
+priv const TC_FLOAT: u8 = 4u8
+priv const TC_DECIMAL: u8 = 5u8
+priv const TC_TIMESTAMP: u8 = 6u8
+priv const TC_SYMBOL: u8 = 7u8
+priv const TC_STRING: u8 = 8u8
+priv const TC_CLOB: u8 = 9u8
+priv const TC_BLOB: u8 = 10u8
+priv const TC_LIST: u8 = 11u8
+priv const TC_SEXP: u8 = 12u8
+priv const TC_STRUCT: u8 = 13u8
+priv const TC_ANNOT: u8 = 14u8
+
+/// Length nibble sentinels.
+priv const LEN_VAR_UINT: u8 = 14u8
+priv const LEN_NULL: u8 = 15u8
+
+/// Mutable cursor and decoder state for the Ion 1.0 binary reader.
+priv struct BinState {
+    priv pos: u64,
+    priv alloc_bytes: u64,
+    priv opts: ReadOptions,
+    priv symtab: SymbolTable,
+}
+
+/// Account for `n` allocated payload bytes against `opts.max_allocation_bytes`.
+@inline
+priv fn bin_charge(mut st: BinState, n: u64, at: u64) fails { Error } {
+    if n > st.opts.max_allocation_bytes || st.alloc_bytes > st.opts.max_allocation_bytes - n {
+        fail ion_err(.AllocationLimitExceeded, at, "Ion binary reader exceeded max_allocation_bytes")
+    }
+    st.alloc_bytes += n
+}
+
+/// Read an Ion 1.0 `VarUInt` bounded by `limit`, returning its `u64` value.
+priv fn read_var_uint(data: [u8], mut st: BinState, limit: u64) -> u64 fails { Error } {
+    let start: u64 = st.pos
+    if st.pos >= limit {
+        fail ion_err(.UnexpectedEof, start, "unexpected EOF reading VarUInt")
+    }
+    // Fast path for 1- and 2-byte VarUInts (symbol IDs, small lengths, timestamp fields).
+    let b0: u8 = data[st.pos]
+    let m0: u64 = (b0 & 0x7Fu8).to_u64()
+    if (b0 & 0x80u8) != 0u8 {
+        st.pos += 1u64
+        return m0
+    }
+    if st.pos + 1u64 < limit {
+        let b1: u8 = data[st.pos + 1u64]
+        if (b1 & 0x80u8) != 0u8 {
+            st.pos += 2u64
+            return (m0 << 7u64) | (b1 & 0x7Fu8).to_u64()
+        }
+    }
+    // General path (3..=10 bytes, overflow-checked).
+    let val: u64 = m0
+    st.pos += 1u64
+    let count: u64 = 1u64
+    while st.pos < limit {
+        let b: u8 = data[st.pos]
+        st.pos += 1u64
+        count += 1u64
+        if (val >> 57u64) != 0u64 {
+            fail ion_err(.Overflow, start, "VarUInt overflows u64")
+        }
+        val = (val << 7u64) | (b & 0x7Fu8).to_u64()
+        if (b & 0x80u8) != 0u8 {
+            return val
+        }
+        if count >= 10u64 {
+            fail ion_err(.Overflow, start, "VarUInt exceeds 10 bytes")
+        }
+    }
+    fail ion_err(.UnexpectedEof, start, "unterminated VarUInt")
+}
+
+/// Read an Ion 1.0 `VarInt` bounded by `limit`, returning `(value, is_negative_zero)`.
+priv fn read_var_int(data: [u8], mut st: BinState, limit: u64) -> (i64, bool) fails { Error } {
+    let start: u64 = st.pos
+    if st.pos >= limit {
+        fail ion_err(.UnexpectedEof, start, "unexpected EOF reading VarInt")
+    }
+    let first: u8 = data[st.pos]
+    st.pos += 1u64
+    let is_neg: bool = (first & 0x40u8) != 0u8
+    let mag: u64 = (first & 0x3Fu8).to_u64()
+    let done: bool = (first & 0x80u8) != 0u8
+    let count: u64 = 1u64
+    while !done {
+        if st.pos >= limit {
+            fail ion_err(.UnexpectedEof, start, "unterminated VarInt")
+        }
+        let b: u8 = data[st.pos]
+        st.pos += 1u64
+        count += 1u64
+        if (mag >> 57u64) != 0u64 {
+            fail ion_err(.Overflow, start, "VarInt overflows i64")
+        }
+        mag = (mag << 7u64) | (b & 0x7Fu8).to_u64()
+        if (b & 0x80u8) != 0u8 {
+            done = true
+        } else if count >= 10u64 {
+            fail ion_err(.Overflow, start, "VarInt exceeds 10 bytes")
+        }
+    }
+    if mag == 0u64 {
+        return (0i64, is_neg)
+    }
+    if is_neg {
+        if mag == 0x8000_0000_0000_0000u64 {
+            return (std.i64.MIN, false)
+        }
+        if mag > 0x8000_0000_0000_0000u64 {
+            fail ion_err(.Overflow, start, "negative VarInt underflows i64")
+        }
+        return (0i64 - mag.to_i64(), false)
+    }
+    if mag > 0x7FFF_FFFF_FFFF_FFFFu64 {
+        fail ion_err(.Overflow, start, "positive VarInt overflows i64")
+    }
+    (mag.to_i64(), false)
+}
+
+/// Read `len` bytes as an Ion 1.0 sign-magnitude big-endian `Int`, returning `(IonInt, is_negative_zero)`.
+priv fn read_signed_int_bytes(bytes: [u8]) -> (IonInt, bool) {
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        return (IonInt.zero(), false)
+    }
+    let first: u8 = bytes[0u64]
+    let is_neg: bool = (first & 0x80u8) != 0u8
+    let first_mag: u8 = first & 0x7Fu8
+    if n <= 8u64 {
+        let mag: u64 = first_mag.to_u64()
+        for i in 1u64..n {
+            mag = (mag << 8u64) | bytes[i].to_u64()
+        }
+        if mag == 0u64 {
+            return (IonInt.zero(), is_neg)
+        }
+        if is_neg {
+            if mag == 0x8000_0000_0000_0000u64 {
+                return (IonInt.from_i64(std.i64.MIN), false)
+            }
+            if mag < 0x8000_0000_0000_0000u64 {
+                return (IonInt.from_i64(0i64 - mag.to_i64()), false)
+            }
+            return (IonInt.from_bigint(std.bigint.BigInt.from_u64(mag).neg()), false)
+        }
+        return (IonInt.from_u64(mag), false)
+    }
+    // Copy magnitude bytes with top sign bit masked off.
+    let mag_buf: Vec<u8> = Vec.with_capacity<u8>(n)
+    mag_buf.push(first_mag)
+    for i in 1u64..n {
+        mag_buf.push(bytes[i])
+    }
+    let val: IonInt = IonInt.from_sign_and_be_bytes(is_neg, mag_buf.view_of())
+    let neg_zero: bool = is_neg && val.is_zero()
+    (move val, neg_zero)
+}
+
+/// Read an Ion 1.0 big-endian unsigned integer into `u32` (used for Symbol IDs).
+priv fn read_uint_u32(bytes: [u8], at: u64) -> u32 fails { Error } {
+    let val: u64 = 0u64
+    for b in bytes {
+        if val > 0x00FF_FFFFu64 {
+            fail ion_err(.Overflow, at, "binary symbol ID overflows u32")
+        }
+        val = (val << 8u64) | b.to_u64()
+    }
+    if val > 0xFFFF_FFFFu64 {
+        fail ion_err(.Overflow, at, "binary symbol ID overflows u32")
+    }
+    val.to_u32()
+}
+
+/// True iff byte `td` is a binary NOP pad descriptor (`T == 0` and `L != 15`).
+@inline
+priv fn is_nop_descriptor(td: u8) -> bool {
+    (td >> 4u8) == TC_NULL_NOP && (td & 0x0Fu8) != LEN_NULL
+}
+
+/// Skip a single NOP pad starting at `st.pos` (caller confirmed `is_nop_descriptor(data[st.pos])`).
+priv fn skip_nop_pad(data: [u8], mut st: BinState, limit: u64) fails { Error } {
+    let start: u64 = st.pos
+    let td: u8 = data[st.pos]
+    let len_code: u8 = td & 0x0Fu8
+    st.pos += 1u64
+    let pad_len: u64 = if len_code == LEN_VAR_UINT {
+        read_var_uint(data, mut st, limit)?
+    } else {
+        len_code.to_u64()
+    }
+    if pad_len > limit - st.pos {
+        fail ion_err(.UnexpectedEof, start, "NOP pad extends past container or stream end")
+    }
+    st.pos += pad_len
+}
+
+/// Skip any consecutive NOP pads up to `limit`.
+priv fn skip_nop_pads(data: [u8], mut st: BinState, limit: u64) fails { Error } {
+    while st.pos < limit && is_nop_descriptor(data[st.pos]) {
+        skip_nop_pad(data, mut st, limit)?
+    }
+}
+
+/// Read the body length for a standard length nibble (`0..=13` inline, `14` VarUInt).
+priv fn read_body_length(data: [u8], mut st: BinState, len_code: u8, limit: u64, at: u64) -> u64 fails { Error } {
+    let len: u64 = if len_code == LEN_VAR_UINT {
+        read_var_uint(data, mut st, limit)?
+    } else {
+        len_code.to_u64()
+    }
+    if len > limit - st.pos {
+        fail ion_err(.UnexpectedEof, at, "value length extends past container or stream end")
+    }
+    len
+}
+
+/// Map binary type code `0..=13` to its `IonType` for typed nulls (`L == 15`).
+priv fn type_code_to_ion_type(tc: u8, at: u64) -> IonType fails { Error } {
+    match tc {
+        0u8 => .Null,
+        1u8 => .Bool,
+        2u8 | 3u8 => .Int,
+        4u8 => .Float,
+        5u8 => .Decimal,
+        6u8 => .Timestamp,
+        7u8 => .Symbol,
+        8u8 => .String,
+        9u8 => .Clob,
+        10u8 => .Blob,
+        11u8 => .List,
+        12u8 => .SExp,
+        13u8 => .Struct,
+        _ => fail ion_err(.InvalidTypeDescriptor, at, "invalid type code for typed null"),
+    }
+}
+
+/// Decode a binary Timestamp body slice (`offset`, `year`, optional `month..second`, optional fraction).
+priv fn decode_binary_timestamp(data: [u8], body_start: u64, body_end: u64, at: u64) -> Timestamp fails { Error } {
+    let ts_st: BinState = BinState {
+        pos: body_start,
+        alloc_bytes: 0u64,
+        opts: ReadOptions.default(),
+        symtab: SymbolTable.new(),
+    }
+    let (off_raw, off_neg_zero) = read_var_int(data, mut ts_st, body_end)?
+    let offset: TimestampOffset = if off_neg_zero {
+        .Unknown
+    } else {
+        if off_raw < MIN_OFFSET_MINUTES.to_i64() || off_raw > MAX_OFFSET_MINUTES.to_i64() {
+            fail ion_err(.InvalidTimestamp, at, "binary timestamp offset out of range")
+        }
+        .Known(off_raw.to_i32())
+    }
+    let year_u64: u64 = read_var_uint(data, mut ts_st, body_end)?
+    if year_u64 < 1u64 || year_u64 > 9999u64 {
+        fail ion_err(.InvalidTimestamp, at, "binary timestamp year out of range")
+    }
+    let year: u16 = year_u64.to_u16()
+    if ts_st.pos == body_end {
+        return Timestamp.from_utc_parts(year, 1u8, 1u8, 0u8, 0u8, 0u8, IonInt.zero(), 0u32, .Year, offset, at)?
+    }
+    let month_u64: u64 = read_var_uint(data, mut ts_st, body_end)?
+    if month_u64 < 1u64 || month_u64 > 12u64 {
+        fail ion_err(.InvalidTimestamp, at, "binary timestamp month out of range")
+    }
+    let month: u8 = month_u64.to_u8()
+    if ts_st.pos == body_end {
+        return Timestamp.from_utc_parts(year, month, 1u8, 0u8, 0u8, 0u8, IonInt.zero(), 0u32, .Month, offset, at)?
+    }
+    let day_u64: u64 = read_var_uint(data, mut ts_st, body_end)?
+    if day_u64 < 1u64 || day_u64 > 31u64 {
+        fail ion_err(.InvalidTimestamp, at, "binary timestamp day out of range")
+    }
+    let day: u8 = day_u64.to_u8()
+    if ts_st.pos == body_end {
+        return Timestamp.from_utc_parts(year, month, day, 0u8, 0u8, 0u8, IonInt.zero(), 0u32, .Day, offset, at)?
+    }
+    let hour_u64: u64 = read_var_uint(data, mut ts_st, body_end)?
+    if hour_u64 > 23u64 {
+        fail ion_err(.InvalidTimestamp, at, "binary timestamp hour out of range")
+    }
+    if ts_st.pos == body_end {
+        fail ion_err(.InvalidTimestamp, at, "binary timestamp specifies hour without minute")
+    }
+    let minute_u64: u64 = read_var_uint(data, mut ts_st, body_end)?
+    if minute_u64 > 59u64 {
+        fail ion_err(.InvalidTimestamp, at, "binary timestamp minute out of range")
+    }
+    let hour: u8 = hour_u64.to_u8()
+    let minute: u8 = minute_u64.to_u8()
+    if ts_st.pos == body_end {
+        return Timestamp.from_utc_parts(year, month, day, hour, minute, 0u8, IonInt.zero(), 0u32, .Minute, offset, at)?
+    }
+    let second_u64: u64 = read_var_uint(data, mut ts_st, body_end)?
+    if second_u64 > 59u64 {
+        fail ion_err(.InvalidTimestamp, at, "binary timestamp second out of range")
+    }
+    let second: u8 = second_u64.to_u8()
+    if ts_st.pos == body_end {
+        return Timestamp.from_utc_parts(year, month, day, hour, minute, second, IonInt.zero(), 0u32, .Second, offset, at)?
+    }
+    // Fractional seconds: VarInt exponent + remaining bytes as signed Int coefficient.
+    let (frac_exp, _exp_neg_zero) = read_var_int(data, mut ts_st, body_end)?
+    let coeff_slice: [u8] = data[ts_st.pos..body_end]
+    let (frac_coeff, coeff_neg_zero) = read_signed_int_bytes(coeff_slice)
+    if coeff_neg_zero || frac_coeff.is_negative() {
+        fail ion_err(.InvalidTimestamp, at, "binary timestamp fractional seconds cannot be negative")
+    }
+    if frac_exp >= 0i64 {
+        if !frac_coeff.is_zero() {
+            fail ion_err(.InvalidTimestamp, at, "binary timestamp fractional seconds >= 1 second")
+        }
+        return Timestamp.from_utc_parts(year, month, day, hour, minute, second, IonInt.zero(), 0u32, .Second, offset, at)?
+    }
+    let digits_u64: u64 = i64_abs_u64(frac_exp)
+    if digits_u64 > 10000u64 {
+        fail ion_err(.AllocationLimitExceeded, at, "binary timestamp fractional precision exceeds limit")
+    }
+    Timestamp.from_utc_parts(
+        year, month, day, hour, minute, second,
+        move frac_coeff, digits_u64.to_u32(), .Second, offset, at,
+    )?
+}
+
+/// Decode one unannotated Ion 1.0 binary value starting at `st.pos` (caller confirmed non-NOP, non-wrapper).
+priv fn read_binary_value(data: [u8], mut st: BinState, limit: u64, depth: u64) -> Value fails { Error } {
+    if st.pos >= limit {
+        fail ion_err(.UnexpectedEof, st.pos, "unexpected EOF expecting binary value")
+    }
+    let start: u64 = st.pos
+    let td: u8 = data[st.pos]
+    let tc: u8 = td >> 4u8
+    let lc: u8 = td & 0x0Fu8
+    st.pos += 1u64
+
+    if tc >= TC_ANNOT {
+        fail ion_err(.InvalidTypeDescriptor, start, "unexpected annotation wrapper or reserved type code in value position")
+    }
+    if lc == LEN_NULL {
+        // Note: `0x3F` is also `null.int` (tc=3, lc=15).
+        return .Null(type_code_to_ion_type(tc, start)?)
+    }
+
+    if tc == TC_NULL_NOP {
+        fail ion_err(.InvalidTypeDescriptor, start, "unexpected NOP pad inside value position")
+    }
+
+    if tc == TC_BOOL {
+        if lc == 0u8 {
+            return .Bool(false)
+        }
+        if lc == 1u8 {
+            return .Bool(true)
+        }
+        fail ion_err(.InvalidTypeDescriptor, start, "illegal length nibble for binary bool")
+    }
+
+    if tc == TC_POS_INT {
+        let len: u64 = read_body_length(data, mut st, lc, limit, start)?
+        let slice: [u8] = data[st.pos..st.pos + len]
+        st.pos += len
+        return .Int(IonInt.from_sign_and_be_bytes(false, slice))
+    }
+
+    if tc == TC_NEG_INT {
+        let len: u64 = read_body_length(data, mut st, lc, limit, start)?
+        if len == 0u64 {
+            fail ion_err(.InvalidNumber, start, "negative zero integer (0x30) is illegal in Ion 1.0")
+        }
+        let slice: [u8] = data[st.pos..st.pos + len]
+        st.pos += len
+        let val: IonInt = IonInt.from_sign_and_be_bytes(true, slice)
+        if val.is_zero() {
+            fail ion_err(.InvalidNumber, start, "negative zero integer (type code 3 with magnitude 0) is illegal in Ion 1.0")
+        }
+        return .Int(move val)
+    }
+
+    if tc == TC_FLOAT {
+        if lc == 0u8 {
+            return .Float(0.0)
+        }
+        if lc == 4u8 {
+            if limit - st.pos < 4u64 {
+                fail ion_err(.UnexpectedEof, start, "truncated 32-bit binary float")
+            }
+            let bits: u32 = std.bytes.load_u32_be(data, st.pos)
+            st.pos += 4u64
+            let f32_val: f32 = std.f32.from_bits(bits)
+            return .Float(f32_val.to_f64())
+        }
+        if lc == 8u8 {
+            if limit - st.pos < 8u64 {
+                fail ion_err(.UnexpectedEof, start, "truncated 64-bit binary float")
+            }
+            let bits: u64 = std.bytes.load_u64_be(data, st.pos)
+            st.pos += 8u64
+            return .Float(std.f64.from_bits(bits))
+        }
+        fail ion_err(.InvalidTypeDescriptor, start, "binary float length must be 0, 4, 8, or 15")
+    }
+
+    if tc == TC_DECIMAL {
+        let len: u64 = read_body_length(data, mut st, lc, limit, start)?
+        if len == 0u64 {
+            return .Decimal(Decimal.zero(0i64))
+        }
+        let body_end: u64 = st.pos + len
+        let (exp, _exp_neg_zero) = read_var_int(data, mut st, body_end)?
+        let coeff_slice: [u8] = data[st.pos..body_end]
+        st.pos = body_end
+        let (coeff, neg_zero) = read_signed_int_bytes(coeff_slice)
+        if neg_zero {
+            return .Decimal(Decimal.negative_zero(exp))
+        }
+        return .Decimal(Decimal.new(move coeff, exp))
+    }
+
+    if tc == TC_TIMESTAMP {
+        let len: u64 = read_body_length(data, mut st, lc, limit, start)?
+        if len <= 1u64 {
+            fail ion_err(.InvalidTimestamp, start, "binary timestamp body length must be >= 2")
+        }
+        let body_start: u64 = st.pos
+        let body_end: u64 = st.pos + len
+        st.pos = body_end
+        let ts: Timestamp = decode_binary_timestamp(data, body_start, body_end, start)?
+        return .Timestamp(move ts)
+    }
+
+    if tc == TC_SYMBOL {
+        let len: u64 = read_body_length(data, mut st, lc, limit, start)?
+        let slice: [u8] = data[st.pos..st.pos + len]
+        st.pos += len
+        let sid: u32 = read_uint_u32(slice, start)?
+        let text: str = st.symtab.resolve(sid, start)?
+        bin_charge(mut st, text.len(), start)?
+        return .Symbol(move text)
+    }
+
+    if tc == TC_STRING {
+        let len: u64 = read_body_length(data, mut st, lc, limit, start)?
+        bin_charge(mut st, len, start)?
+        let slice: [u8] = data[st.pos..st.pos + len]
+        st.pos += len
+        let text: str = try {
+            std.text.from_utf8_slice(slice)?
+        } catch {
+            std.Malformed { .. } => fail ion_err(.InvalidUtf8, start, "invalid UTF-8 in binary string"),
+        }
+        return .String(move text)
+    }
+
+    if tc == TC_CLOB {
+        let len: u64 = read_body_length(data, mut st, lc, limit, start)?
+        bin_charge(mut st, len, start)?
+        let out: Vec<u8> = data[st.pos..st.pos + len].to_vec()
+        st.pos += len
+        return .Clob(move out)
+    }
+
+    if tc == TC_BLOB {
+        let len: u64 = read_body_length(data, mut st, lc, limit, start)?
+        bin_charge(mut st, len, start)?
+        let out: Vec<u8> = data[st.pos..st.pos + len].to_vec()
+        st.pos += len
+        return .Blob(move out)
+    }
+
+    if tc == TC_LIST || tc == TC_SEXP {
+        if depth >= st.opts.max_depth {
+            fail ion_err(.DepthLimitExceeded, start, "binary sequence nesting exceeded max_depth")
+        }
+        let len: u64 = read_body_length(data, mut st, lc, limit, start)?
+        let end: u64 = st.pos + len
+        let items: Vec<Element> = Vec.new<Element>()
+        while st.pos < end {
+            skip_nop_pads(data, mut st, end)?
+            if st.pos >= end {
+                break
+            }
+            let item: Element = read_binary_element(data, mut st, end, depth + 1u64)?
+            bin_charge(mut st, 16u64, start)?
+            items.push(move item)
+        }
+        return if tc == TC_LIST { .List(move items) } else { .SExp(move items) }
+    }
+
+    if tc == TC_STRUCT {
+        if depth >= st.opts.max_depth {
+            fail ion_err(.DepthLimitExceeded, start, "binary struct nesting exceeded max_depth")
+        }
+        let len: u64 = if lc == 1u8 {
+            // Ordered/sorted struct (`0xD1`): length follows as VarUInt and MUST be > 0!
+            let ordered_len: u64 = read_var_uint(data, mut st, limit)?
+            if ordered_len == 0u64 {
+                fail ion_err(.InvalidTypeDescriptor, start, "ordered binary struct (0xD1) cannot have length 0")
+            }
+            if ordered_len > limit - st.pos {
+                fail ion_err(.UnexpectedEof, start, "ordered binary struct extends past limit")
+            }
+            ordered_len
+        } else {
+            read_body_length(data, mut st, lc, limit, start)?
+        }
+        let end: u64 = st.pos + len
+        let fields: Vec<(str, Element)> = Vec.new<(str, Element)>()
+        while st.pos < end {
+            let field_pos: u64 = st.pos
+            let sid_u64: u64 = read_var_uint(data, mut st, end)?
+            if sid_u64 > 0xFFFF_FFFFu64 {
+                fail ion_err(.Overflow, field_pos, "struct field SID overflows u32")
+            }
+            if st.pos >= end {
+                fail ion_err(.UnexpectedEof, field_pos, "struct field name without value")
+            }
+            if is_nop_descriptor(data[st.pos]) {
+                skip_nop_pad(data, mut st, end)?
+                continue
+            }
+            let fname: str = st.symtab.resolve(sid_u64.to_u32(), field_pos)?
+            bin_charge(mut st, fname.len() + 16u64, field_pos)?
+            let fval: Element = read_binary_element(data, mut st, end, depth + 1u64)?
+            fields.push((move fname, move fval))
+        }
+        return .Struct(move fields)
+    }
+
+    fail ion_err(.InvalidTypeDescriptor, start, "unhandled binary type code")
+}
+
+/// Decode one Ion 1.0 binary element (optional Annotation Wrapper + value) bounded by `limit`.
+priv fn read_binary_element(data: [u8], mut st: BinState, limit: u64, depth: u64) -> Element fails { Error } {
+    if st.pos >= limit {
+        fail ion_err(.UnexpectedEof, st.pos, "unexpected EOF reading binary element")
+    }
+    let start: u64 = st.pos
+    let td: u8 = data[st.pos]
+    let tc: u8 = td >> 4u8
+    let lc: u8 = td & 0x0Fu8
+
+    if tc == TC_ANNOT {
+        if lc == 0u8 || lc == LEN_NULL {
+            fail ion_err(.InvalidAnnotation, start, "illegal annotation wrapper length nibble (0 or 15)")
+        }
+        st.pos += 1u64
+        let wrapper_len: u64 = read_body_length(data, mut st, lc, limit, start)?
+        let wrapper_end: u64 = st.pos + wrapper_len
+        let annot_len: u64 = read_var_uint(data, mut st, wrapper_end)?
+        if annot_len == 0u64 {
+            fail ion_err(.InvalidAnnotation, start, "annotation wrapper has zero-length annotation sequence")
+        }
+        if annot_len > wrapper_end - st.pos {
+            fail ion_err(.InvalidAnnotation, start, "annotation sequence exceeds wrapper length")
+        }
+        let annot_end: u64 = st.pos + annot_len
+        let anns: Vec<str> = Vec.new<str>()
+        while st.pos < annot_end {
+            let sid_pos: u64 = st.pos
+            let sid_u64: u64 = read_var_uint(data, mut st, annot_end)?
+            if sid_u64 > 0xFFFF_FFFFu64 {
+                fail ion_err(.Overflow, sid_pos, "annotation SID overflows u32")
+            }
+            let ann_text: str = st.symtab.resolve(sid_u64.to_u32(), sid_pos)?
+            bin_charge(mut st, ann_text.len() + 8u64, sid_pos)?
+            anns.push(move ann_text)
+        }
+        if st.pos >= wrapper_end {
+            fail ion_err(.InvalidAnnotation, start, "annotation wrapper has no wrapped value")
+        }
+        let inner_td: u8 = data[st.pos]
+        if is_nop_descriptor(inner_td) {
+            fail ion_err(.InvalidAnnotation, st.pos, "NOP pad cannot appear inside an annotation wrapper")
+        }
+        if (inner_td >> 4u8) == TC_ANNOT {
+            fail ion_err(.InvalidAnnotation, st.pos, "nested annotation wrapper is illegal in Ion 1.0")
+        }
+        let val: Value = read_binary_value(data, mut st, wrapper_end, depth)?
+        if st.pos != wrapper_end {
+            fail ion_err(.InvalidAnnotation, st.pos, "wrapped value length did not match annotation wrapper length")
+        }
+        return Element.annotated(move anns, move val)
+    }
+
+    let val: Value = read_binary_value(data, mut st, limit, depth)?
+    Element.new(move val)
+}
+
+/// True iff `data` at `pos` begins with a 4-byte Ion Version Marker (`0xE0 <major> <minor> 0xEA`).
+@inline
+priv fn is_ivm_at(data: [u8], pos: u64) -> bool {
+    pos + 4u64 <= data.len() && data[pos] == 0xE0u8 && data[pos + 3u64] == 0xEAu8
+}
+
+/// Read all application elements from an Ion 1.0 binary stream with explicit `ReadOptions`.
+///
+/// Validates the initial Ion 1.0 IVM (`0xE0 0x01 0x00 0xEA`), processes mid-stream IVM resets
+/// and `$ion_symbol_table` local symbol tables automatically, skips NOP pads, and enforces
+/// `max_depth` and `max_allocation_bytes`.
+pub fn read_binary_with(data: [u8], opts: ReadOptions) -> Vec<Element> fails { Error } {
+    let n: u64 = data.len()
+    if n < 4u64 {
+        fail ion_err(.InvalidIvm, 0u64, "binary Ion stream shorter than 4-byte IVM")
+    }
+    if data[0u64] != 0xE0u8 || data[3u64] != 0xEAu8 {
+        fail ion_err(.InvalidIvm, 0u64, "binary Ion stream does not begin with a valid IVM")
+    }
+    if data[1u64] != 0x01u8 || data[2u64] != 0x00u8 {
+        fail ion_err(.InvalidIvm, 0u64, "unsupported Ion binary version (only Ion 1.0 is supported)")
+    }
+
+    let st: BinState = BinState {
+        pos: 4u64,
+        alloc_bytes: 0u64,
+        opts,
+        symtab: SymbolTable.new(),
+    }
+    let out: Vec<Element> = Vec.new<Element>()
+    let max_syms: u64 = opts.max_allocation_bytes / 16u64
+
+    while st.pos < n {
+        skip_nop_pads(data, mut st, n)?
+        if st.pos >= n {
+            break
+        }
+        let item_start: u64 = st.pos
+        // Top-level IVM (`0xE0 <major> <minor> 0xEA`).
+        if data[st.pos] == 0xE0u8 {
+            if !is_ivm_at(data, st.pos) {
+                fail ion_err(.InvalidIvm, item_start, "malformed mid-stream IVM")
+            }
+            if data[st.pos + 1u64] != 0x01u8 || data[st.pos + 2u64] != 0x00u8 {
+                fail ion_err(.InvalidIvm, item_start, "unsupported mid-stream Ion binary version")
+            }
+            st.pos += 4u64
+            st.symtab.reset()
+            continue
+        }
+        let elem: Element = read_binary_element(data, mut st, n, 0u64)?
+        let is_lst: bool = !elem.annotations.is_empty()
+            && elem.annotations[0u64] == r"$ion_symbol_table"
+            && (elem.value is .Struct(_))
+        if is_lst {
+            match elem.value {
+                .Struct(fields) => st.symtab.apply_lst_struct(fields.view_of(), item_start, max_syms)?,
+                _ => {},
+            }
+            continue
+        }
+        // Unannotated top-level symbol `$ion_1_0` (e.g. binary `0x71 0x02`) is a no-op per Ion 1.0 spec.
+        if elem.annotations.is_empty() && (elem.value is .Symbol(sym_s) && sym_s == r"$ion_1_0") {
+            continue
+        }
+        out.push(move elem)
+    }
+    out
+}
+
+/// Read all application elements from an Ion 1.0 binary stream with default `ReadOptions`.
+pub fn read_binary(data: [u8]) -> Vec<Element> fails { Error } {
+    read_binary_with(data, ReadOptions.default())?
+}

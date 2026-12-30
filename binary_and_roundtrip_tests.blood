@@ -1,0 +1,443 @@
+/// Comprehensive Ion 1.0 Binary Codec, Spec Wire Vectors, Roundtrip Transcoder,
+/// Negative/Malformed Input, and Anti-DoS Limit Tests.
+namespace ion
+
+/// Helper: prepend Ion 1.0 IVM to raw binary body bytes.
+priv fn with_ivm(body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(4u64 + body.len())
+    out.push_bytes(ION_1_0_IVM)
+    out.push_bytes(body)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 1. Exact Ion 1.0 Binary Wire Format Vectors
+// ---------------------------------------------------------------------------
+
+test "binary empty stream and all 13 typed nulls" {
+    assert read_binary(ION_1_0_IVM)?.is_empty()
+    assert is_binary(ION_1_0_IVM)
+    assert !is_binary([0x7Bu8, 0x7Du8])
+
+    let raw: Vec<u8> = with_ivm([
+        0x0Fu8, 0x1Fu8, 0x2Fu8, 0x3Fu8, 0x4Fu8, 0x5Fu8, 0x6Fu8,
+        0x7Fu8, 0x8Fu8, 0x9Fu8, 0xAFu8, 0xBFu8, 0xCFu8, 0xDFu8,
+    ])
+    let elems: Vec<Element> = read_all(raw.view_of())?
+    assert elems.len() == 14u64
+    assert elems[0u64] == Element.null(.Null)
+    assert elems[1u64] == Element.null(.Bool)
+    assert elems[2u64] == Element.null(.Int)
+    assert elems[3u64] == Element.null(.Int)
+    assert elems[4u64] == Element.null(.Float)
+    assert elems[5u64] == Element.null(.Decimal)
+    assert elems[6u64] == Element.null(.Timestamp)
+    assert elems[7u64] == Element.null(.Symbol)
+    assert elems[8u64] == Element.null(.String)
+    assert elems[9u64] == Element.null(.Clob)
+    assert elems[10u64] == Element.null(.Blob)
+    assert elems[11u64] == Element.null(.List)
+    assert elems[12u64] == Element.null(.SExp)
+    assert elems[13u64] == Element.null(.Struct)
+}
+
+test "binary wire parity for system symbols structs and annotations" {
+    // Vectors directly from amazon-ion/ion-rust `writer.rs`!
+    assert text_to_binary("name")? == with_ivm([0x71u8, 0x04u8])
+    assert text_to_binary(r"$ion_symbol_table")? == with_ivm([0x71u8, 0x03u8])
+    assert text_to_binary("{name: 1}")? == with_ivm([0xD3u8, 0x84u8, 0x21u8, 0x01u8])
+    assert text_to_binary("name::1")? == with_ivm([0xE4u8, 0x81u8, 0x84u8, 0x21u8, 0x01u8])
+}
+
+test "binary floats 0B 4B f32 and 8B f64" {
+    // 0x40 (+0.0), 0x44 + f32(1.5 = 0x3FC00000), 0x48 + f64(-0.0 = 0x8000000000000000),
+    // 0x44 + f32(+inf = 0x7F800000), 0x44 + f32(NaN = 0x7FC00000)
+    let raw: Vec<u8> = with_ivm([
+        0x40u8,
+        0x44u8, 0x3Fu8, 0xC0u8, 0x00u8, 0x00u8,
+        0x48u8, 0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x44u8, 0x7Fu8, 0x80u8, 0x00u8, 0x00u8,
+        0x44u8, 0x7Fu8, 0xC0u8, 0x00u8, 0x00u8,
+    ])
+    let elems: Vec<Element> = read_binary(raw.view_of())?
+    assert elems.len() == 5u64
+    assert elems[0u64] == Element.float(0.0)
+    assert elems[1u64] == Element.float(1.5)
+    assert elems[2u64] == Element.float(NEG_ZERO_F64)
+    assert !Element.ion_eq(elems[0u64], elems[2u64])
+    assert elems[3u64] == Element.float(std.f64.INFINITY)
+    assert Element.ion_eq(elems[4u64], Element.float(std.f64.NAN))
+}
+
+test "binary decimals 0d0 negative zero and big coefficients" {
+    // 0x50 = 0d0
+    // 0x51 0xC1 = 0d-1 (0.0)
+    // 0x52 0x80 0x80 = -0d0
+    // 0x53 0xC2 0x04 0xD2 = 1234 * 10^-2 = 12.34
+    // 0x53 0xC2 0x84 0xD2 = -1234 * 10^-2 = -12.34
+    let raw: Vec<u8> = with_ivm([
+        0x50u8,
+        0x51u8, 0xC1u8,
+        0x52u8, 0x80u8, 0x80u8,
+        0x53u8, 0xC2u8, 0x04u8, 0xD2u8,
+        0x53u8, 0xC2u8, 0x84u8, 0xD2u8,
+    ])
+    let elems: Vec<Element> = read_binary(raw.view_of())?
+    assert elems.len() == 5u64
+    assert elems[0u64] == Element.decimal(Decimal.zero(0i64))
+    assert elems[1u64] == Element.decimal(Decimal.zero(-1i64))
+    assert elems[2u64] == Element.decimal(Decimal.negative_zero(0i64))
+    assert elems[3u64] == Element.decimal(Decimal.from_i64(1234i64, -2i64))
+    assert elems[4u64] == Element.decimal(Decimal.from_i64(-1234i64, -2i64))
+
+    // Verify exact re-encoding of 0d0 is single byte 0x50!
+    assert write_binary([Element.decimal(Decimal.zero(0i64))])? == with_ivm([0x50u8])
+}
+
+test "binary timestamps utc localization across year boundaries" {
+    // 2024-01-01T00:30:00+02:00 <-> UTC 2023-12-31T22:30:00
+    // 2023-12-31T23:30:00-02:00 <-> UTC 2024-01-01T01:30:00
+    // Plus all 5 precisions, unknown offset, .0, and 25-digit fraction!
+    let text: str = "2024T 2024-02T 2024-02-29T 2024-01-01T00:30+02:00 2023-12-31T23:30:00-02:00 2024-06-15T12:00:00-00:00 2024-06-15T12:00:00.0Z 2024-06-15T12:00:00.000500+05:30 2024-06-15T12:00:00.0000000000000000000012345Z"
+    let orig: Vec<Element> = read_text(text)?
+    let bin: Vec<u8> = write_binary(orig.view_of())?
+    let decoded: Vec<Element> = read_binary(bin.view_of())?
+    assert ion_eq_stream(orig.view_of(), decoded.view_of())
+}
+
+test "binary sorted struct L=1 and NOP padding everywhere" {
+    // Sorted struct 0xD1 with length VarUInt(6) = 0x86:
+    //   field SID 4 ("name") -> NOP 0x00 (skipped!)
+    //   field SID 4 ("name") -> int 1 (0x21 0x01)
+    //   field SID 5 ("version") -> int 2 (0x21 0x02)
+    // Plus top-level NOP 0x00, 2-byte NOP 0x02 0xAA 0xBB, VarUInt NOP 0x0E 0x81 0xCC,
+    // and list containing NOP pads.
+    let raw: Vec<u8> = with_ivm([
+        0x00u8,
+        0x02u8, 0xAAu8, 0xBBu8,
+        0x0Eu8, 0x81u8, 0xCCu8,
+        0xD1u8, 0x88u8,
+            0x84u8, 0x00u8,
+            0x84u8, 0x21u8, 0x01u8,
+            0x85u8, 0x21u8, 0x02u8,
+        0xB5u8, 0x00u8, 0x21u8, 0x07u8, 0x01u8, 0xFFu8,
+        0x00u8,
+    ])
+    let elems: Vec<Element> = read_binary(raw.view_of())?
+    assert elems.len() == 2u64
+    assert elems[0u64] == Element.struct_val([("name", Element.int(1i64)), ("version", Element.int(2i64))])
+    assert elems[1u64] == Element.list([Element.int(7i64)])
+}
+
+test "binary local symbol table append and mid-stream ivm reset" {
+    // Stream 1: LST { symbols: ["foo"] } -> symbol $10 ("foo")
+    // Append LST { imports: $ion_symbol_table, symbols: ["bar"] } -> [$10, $11] (["foo", "bar"])
+    // IVM reset -> $4 ("name"), and top-level $2 (0x71 0x02) skipped!
+    let raw: Vec<u8> = with_ivm([
+        // $ion_symbol_table::{ symbols: ["foo"] }
+        // List ["foo"] = 0xB4 0x83 'f' 'o' 'o' (5B); Struct = 0xD6 0x87 + 5B (7B); Wrapper = 0xE9 0x81 0x83 + 7B
+        0xE9u8, 0x81u8, 0x83u8, 0xD6u8, 0x87u8, 0xB4u8, 0x83u8, 'f', 'o', 'o',
+        0x71u8, 0x0Au8, // $10 = "foo"
+        // $ion_symbol_table::{ imports: $ion_symbol_table, symbols: ["bar"] }
+        // Struct body = 0x86 0x71 0x03 (3B) + 0x87 0xB4 0x83 'b' 'a' 'r' (6B) = 9B -> 0xD9 (10B); Wrapper = 0xEC 0x81 0x83 + 10B
+        0xECu8, 0x81u8, 0x83u8, 0xD9u8, 0x86u8, 0x71u8, 0x03u8, 0x87u8, 0xB4u8, 0x83u8, 'b', 'a', 'r',
+        0xB4u8, 0x71u8, 0x0Au8, 0x71u8, 0x0Bu8, // [$10, $11]
+        // Mid-stream IVM reset
+        0xE0u8, 0x01u8, 0x00u8, 0xEAu8,
+        0x71u8, 0x02u8, // top-level unannotated $ion_1_0 skipped!
+        0x71u8, 0x04u8, // $4 = "name"
+    ])
+    let elems: Vec<Element> = read_binary(raw.view_of())?
+    assert elems.len() == 3u64
+    assert elems[0u64] == Element.symbol("foo")
+    assert elems[1u64] == Element.list([Element.symbol("foo"), Element.symbol("bar")])
+    assert elems[2u64] == Element.symbol("name")
+}
+
+test "full roundtrip chain text -> binary -> text -> binary -> element" {
+    let doc: str = r#"
+        $ion_1_0
+        doc::v1::{
+            nulls: [null, null.bool, null.int, null.float, null.decimal, null.timestamp, null.string, null.symbol, null.blob, null.clob, null.struct, null.list, null.sexp],
+            flags: [true, false],
+            ints: [0, -1, 127, 128, -9223372036854775808, 9223372036854775807, 340282366920938463463374607431768211455, -340282366920938463463374607431768211456],
+            floats: [0e0, -0e0, 1.25e0, -3.5e-12, +inf, -inf, nan],
+            decimals: [0., -0., 0.0, -0.00, 123.456, -987654321098765432109876543210.001d-5],
+            times: [2024T, 2024-05T, 2024-05-19T, 2024-05-19T08:15-00:00, 2024-05-19T08:15:30.050-03:00, 2024-05-19T08:15:30Z],
+            strings: ["", "ascii", "café 🚀\n\t\0", '''long ''' '''text'''],
+            symbols: ['', foo, 'true', '$10', '$ion_1_0', '$', "dup"],
+            lobs: [{{}}, {{aGVsbG8=}}, {{"abc\x00\xff"}}],
+            expr: (+ 1 (* 2 3) a::b::'op'),
+            dup: 1,
+            dup: 2
+        }
+    "#
+    let e1: Vec<Element> = read_text(doc)?
+    let b1: Vec<u8> = text_to_binary(doc)?
+    assert is_binary(b1.view_of())
+    let t2: str = binary_to_text(b1.view_of())?
+    let e2: Vec<Element> = read_all(b1.view_of())?
+    assert ion_eq_stream(e1.view_of(), e2.view_of())
+
+    let b2: Vec<u8> = text_to_binary(t2)?
+    let e3: Vec<Element> = read_all(b2.view_of())?
+    assert ion_eq_stream(e1.view_of(), e3.view_of())
+
+    let pretty: str = binary_to_text_pretty(b2.view_of())?
+    let e4: Vec<Element> = read_text(pretty)?
+    assert ion_eq_stream(e1.view_of(), e4.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 2. Negative / Malformed Binary & Text Tests + Anti-DoS Limits
+// ---------------------------------------------------------------------------
+
+/// Assert that `read_binary(bytes)` fails with `want`.
+priv fn assert_bin_err(bytes: [u8], want: ErrorKind) {
+    let got: Option<ErrorKind> = try {
+        let _ = read_binary(bytes)?
+        .None
+    } catch {
+        Error { kind, .. } => .Some(kind),
+    }
+    assert got == .Some(want)
+}
+
+/// Assert that `read_text(s)` fails with `want`.
+priv fn assert_text_err(s: str, want: ErrorKind) {
+    let got: Option<ErrorKind> = try {
+        let _ = read_text(s)?
+        .None
+    } catch {
+        Error { kind, .. } => .Some(kind),
+    }
+    assert got == .Some(want)
+}
+
+test "malformed binary inputs fail cleanly with expected ErrorKind" {
+    // Truncated / bad IVM / unsupported version
+    assert_bin_err([0xE0u8, 0x01u8], .InvalidIvm)
+    assert_bin_err([0x00u8, 0x01u8, 0x00u8, 0xEAu8], .InvalidIvm)
+    assert_bin_err([0xE0u8, 0x02u8, 0x00u8, 0xEAu8], .InvalidIvm)
+    // Negative zero integer (0x30 and 0x31 0x00)
+    assert_bin_err(with_ivm([0x30u8]).view_of(), .InvalidNumber)
+    assert_bin_err(with_ivm([0x31u8, 0x00u8]).view_of(), .InvalidNumber)
+    // Illegal bool & float lengths & reserved type code 0xF0
+    assert_bin_err(with_ivm([0x12u8]).view_of(), .InvalidTypeDescriptor)
+    assert_bin_err(with_ivm([0x42u8, 0x00u8, 0x00u8]).view_of(), .InvalidTypeDescriptor)
+    assert_bin_err(with_ivm([0xF0u8]).view_of(), .InvalidTypeDescriptor)
+    // Empty ordered struct (0xD1 0x80)
+    assert_bin_err(with_ivm([0xD1u8, 0x80u8]).view_of(), .InvalidTypeDescriptor)
+    // Bad annotation wrappers (empty annots, nested wrapper, NOP inside wrapper, mismatched length, truncated wrapper)
+    assert_bin_err(with_ivm([0xE2u8, 0x80u8, 0x20u8]).view_of(), .InvalidAnnotation)
+    assert_bin_err(with_ivm([0xE3u8, 0x81u8, 0x84u8, 0x00u8]).view_of(), .InvalidAnnotation)
+    assert_bin_err(with_ivm([0xE6u8, 0x81u8, 0x84u8, 0xE3u8, 0x81u8, 0x84u8, 0x20u8]).view_of(), .InvalidAnnotation)
+    assert_bin_err(with_ivm([0xE4u8, 0x81u8, 0x84u8, 0x20u8, 0x20u8]).view_of(), .InvalidAnnotation)
+    assert_bin_err(with_ivm([0xE5u8, 0x81u8, 0x84u8, 0x20u8, 0x20u8]).view_of(), .UnexpectedEof)
+    // Truncated string & invalid UTF-8 string
+    assert_bin_err(with_ivm([0x85u8, 'a', 'b']).view_of(), .UnexpectedEof)
+    assert_bin_err(with_ivm([0x82u8, 0xFFu8, 0xFEu8]).view_of(), .InvalidUtf8)
+    // Unknown symbol ID ($99) and $0
+    assert_bin_err(with_ivm([0x71u8, 99u8]).view_of(), .UnknownSymbolId)
+    assert_bin_err(with_ivm([0x70u8]).view_of(), .UnknownSymbolId)
+    // Timestamp length <= 1 and hour-without-minute
+    assert_bin_err(with_ivm([0x61u8, 0x80u8]).view_of(), .InvalidTimestamp)
+    assert_bin_err(with_ivm([0x66u8, 0x80u8, 0x0Fu8, 0xE8u8, 0x81u8, 0x81u8, 0x85u8]).view_of(), .InvalidTimestamp)
+}
+
+test "malformed text inputs fail cleanly with expected ErrorKind" {
+    // Unterminated constructs
+    assert_text_err("\"hello", .UnexpectedEof)
+    assert_text_err("'''hello", .UnexpectedEof)
+    assert_text_err("/* oops", .UnexpectedEof)
+    assert_text_err("[1, 2", .UnexpectedEof)
+    assert_text_err("{a: 1", .UnexpectedEof)
+    assert_text_err("(1 2", .UnexpectedEof)
+    assert_text_err("{{aGVs", .UnexpectedEof)
+    // Bad escapes & surrogates & clob \u
+    assert_text_err("\"\\z\"", .InvalidEscape)
+    assert_text_err("\"\\uD800\"", .InvalidEscape)
+    assert_text_err("\"\\uDC00\"", .InvalidEscape)
+    assert_text_err("\"\\U00110000\"", .InvalidEscape)
+    assert_text_err("{{\"\\u0041\"}}", .InvalidEscape)
+    assert_text_err("{{\"é\"}}", .InvalidClob)
+    // Bad numbers
+    assert_text_err("01", .InvalidNumber)
+    assert_text_err("-01", .InvalidNumber)
+    assert_text_err("1__0", .InvalidNumber)
+    assert_text_err("1_", .InvalidNumber)
+    assert_text_err("0x", .InvalidNumber)
+    assert_text_err("0b", .InvalidNumber)
+    assert_text_err("123/4", .InvalidNumber)
+    assert_text_err("+1", .InvalidSyntax)
+    // Bad annotations, nulls, containers, blobs
+    assert_text_err("null.bogus", .InvalidSyntax)
+    assert_text_err("null::1", .InvalidAnnotation)
+    assert_text_err("a::", .InvalidAnnotation)
+    assert_text_err("[1,,2]", .InvalidSyntax)
+    assert_text_err("[,1]", .InvalidSyntax)
+    assert_text_err("{{not!base64}}", .InvalidBlob)
+    assert_text_err(r"$ion_2_0", .InvalidIvm)
+    // Bad timestamps
+    assert_text_err("2023-02-29T", .InvalidTimestamp)
+    assert_text_err("2024-13-01T", .InvalidTimestamp)
+    assert_text_err("2024-01-01T12:00", .InvalidTimestamp)
+    assert_text_err("0001-01-01T00:00:00+00:01", .InvalidTimestamp)
+    assert_text_err("9999-12-31T23:59:59-00:01", .InvalidTimestamp)
+    // Duplicate LST fields
+    assert_text_err(r"$ion_symbol_table::{ symbols: ['a'], symbols: ['b'] }", .InvalidSymbolTable)
+    assert_text_err(r"$ion_symbol_table::{ imports: $ion_symbol_table, imports: $ion_symbol_table }", .InvalidSymbolTable)
+}
+
+test "anti-dos max_depth and max_allocation_bytes enforced in text and binary" {
+    let deep_text: std.text.Builder = std.text.Builder.new()
+    for _ in 0u64..20u64 {
+        deep_text.push_byte('[')
+    }
+    deep_text.push_byte('1')
+    for _ in 0u64..20u64 {
+        deep_text.push_byte(']')
+    }
+    let s: str = deep_text.finish()
+    let bin: Vec<u8> = text_to_binary(s)?
+
+    let strict_depth: ReadOptions = ReadOptions { max_depth: 10u64, max_allocation_bytes: 1_000_000u64 }
+    let text_depth_err: Option<ErrorKind> = try {
+        let _ = read_text_with(s, strict_depth)?
+        .None
+    } catch {
+        Error { kind, .. } => .Some(kind),
+    }
+    assert text_depth_err == .Some(.DepthLimitExceeded)
+
+    let bin_depth_err: Option<ErrorKind> = try {
+        let _ = read_binary_with(bin.view_of(), strict_depth)?
+        .None
+    } catch {
+        Error { kind, .. } => .Some(kind),
+    }
+    assert bin_depth_err == .Some(.DepthLimitExceeded)
+
+    // Allocation cap
+    let strict_alloc: ReadOptions = ReadOptions { max_depth: 128u64, max_allocation_bytes: 16u64 }
+    let big_str: str = "\"012345678901234567890123456789\""
+    let big_bin: Vec<u8> = text_to_binary(big_str)?
+    let text_alloc_err: Option<ErrorKind> = try {
+        let _ = read_text_with(big_str, strict_alloc)?
+        .None
+    } catch {
+        Error { kind, .. } => .Some(kind),
+    }
+    assert text_alloc_err == .Some(.AllocationLimitExceeded)
+
+    let bin_alloc_err: Option<ErrorKind> = try {
+        let _ = read_binary_with(big_bin.view_of(), strict_alloc)?
+        .None
+    } catch {
+        Error { kind, .. } => .Some(kind),
+    }
+    assert bin_alloc_err == .Some(.AllocationLimitExceeded)
+}
+
+test "read_one rejects empty and multi-value streams" {
+    let empty_err: Option<ErrorKind> = try {
+        let _ = read_one([])?
+        .None
+    } catch {
+        Error { kind, .. } => .Some(kind),
+    }
+    assert empty_err == .Some(.UnexpectedEof)
+
+    let multi_err: Option<ErrorKind> = try {
+        let _ = read_one_text("1 2")?
+        .None
+    } catch {
+        Error { kind, .. } => .Some(kind),
+    }
+    assert multi_err == .Some(.TrailingData)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Ion 1.0 Equivalence / Non-Equivalence Matrix, Sign-Bit Boundaries & Large Streams
+// ---------------------------------------------------------------------------
+
+test "ion-tests equivs and non-equivs conformance groups" {
+    // Equivalent integer spellings
+    let eq_zero: Vec<Element> = read_text("0 -0 0x0 -0x0 0b0 -0b0")?
+    for i in 1u64..eq_zero.len() {
+        assert Element.ion_eq(eq_zero[0u64], eq_zero[i])
+    }
+
+    // Equivalent decimal spellings
+    let eq_dec_zero: Vec<Element> = read_text("0. 0d0 0D0 0d+0 0d-0 0.d0")?
+    for i in 1u64..eq_dec_zero.len() {
+        assert Element.ion_eq(eq_dec_zero[0u64], eq_dec_zero[i])
+    }
+    let eq_dec_neg_zero: Vec<Element> = read_text("-0. -0d0 -0D0 -0d+0 -0d-0")?
+    for i in 1u64..eq_dec_neg_zero.len() {
+        assert Element.ion_eq(eq_dec_neg_zero[0u64], eq_dec_neg_zero[i])
+    }
+    let eq_dec_val: Vec<Element> = read_text("123.45 12345d-2 1.2345d2 12.345d1 0.12345d3")?
+    for i in 1u64..eq_dec_val.len() {
+        assert Element.ion_eq(eq_dec_val[0u64], eq_dec_val[i])
+    }
+
+    // Pairwise non-equivalent values across types, precision, sign, and offsets
+    let non_eq: Vec<Element> = read_text("null null.bool null.int 0 0. -0. 0.0 0.00 0e0 -0e0 2020T 2020-01T 2020-01-01T 2020-01-01T00:00Z 2020-01-01T00:00-00:00 2020-01-01T00:00:00Z 2020-01-01T00:00:00.0Z \"a\" a [] () {}")?
+    for i in 0u64..non_eq.len() {
+        assert Element.ion_eq(non_eq[i], non_eq[i])
+        assert Element.ion_cmp(non_eq[i], non_eq[i]) is .Equal
+        for j in (i + 1u64)..non_eq.len() {
+            assert !Element.ion_eq(non_eq[i], non_eq[j])
+            let c1: Ordering = Element.ion_cmp(non_eq[i], non_eq[j])
+            let c2: Ordering = Element.ion_cmp(non_eq[j], non_eq[i])
+            assert !(c1 is .Equal)
+            match (c1, c2) {
+                (.Less, .Greater) => {},
+                (.Greater, .Less) => {},
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "binary sign-bit boundary values for int decimal and timestamp fractions" {
+    // 127, 128 (0x80 high bit set!), 255, 256, 32767, 32768 (0x8000), 65535, 65536, 2^63, -2^63
+    let text: str = "127 -127 128 -128 255 -255 256 -256 32767 -32767 32768 -32768 65535 -65535 128. -128. 255d-2 -255d-2 32768d-4 -32768d-4 2024-01-01T00:00:00.128Z 2024-01-01T00:00:00.255Z 2024-01-01T00:00:00.800000Z"
+    let orig: Vec<Element> = read_text(text)?
+    let bin: Vec<u8> = write_binary(orig.view_of())?
+    let back: Vec<Element> = read_binary(bin.view_of())?
+    assert ion_eq_stream(orig.view_of(), back.view_of())
+}
+
+test "binary multi-byte VarUInt symbol table (>150 symbols) and long VarUInt containers" {
+    let fields: Vec<(str, Element)> = Vec.new<(str, Element)>()
+    let long_anns: Vec<str> = Vec.new<str>()
+    for i in 0u64..160u64 {
+        let name: str = "sym_field_$i"
+        fields.push((name.clone(), Element.int(i.to_i64())))
+        if i < 20u64 {
+            long_anns.push(name)
+        }
+    }
+    let big_blob: Vec<u8> = Vec.filled<u8>(300u64, 0xABu8)
+    fields.push(("big_blob", Element.blob(move big_blob)))
+    let root: Element = Element.annotated(move long_anns, .Struct(move fields))
+    let bin: Vec<u8> = write_binary([root.clone()])?
+    let back: Vec<Element> = read_binary(bin.view_of())?
+    assert back.len() == 1u64
+    assert Element.ion_eq(root, back[0u64])
+}
+
+test "shared symbol table import reserves placeholder SIDs" {
+    let doc: str = r#"
+        $ion_symbol_table::{
+            imports: [{ name: "ext_shared", version: 1, max_id: 3 }],
+            symbols: ["after_shared"]
+        }
+        $13
+    "#
+    let elems: Vec<Element> = read_text(doc)?
+    assert elems.len() == 1u64
+    assert elems[0u64] == Element.symbol("after_shared")
+}

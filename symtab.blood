@@ -1,0 +1,336 @@
+/// Amazon Ion 1.0 System & Local Symbol Tables (`SymbolId`, `SymbolTable`).
+///
+/// Pre-populated with the exact Ion 1.0 System Symbol Table (SIDs `1..=9`), supporting automatic
+/// local symbol table replacement, `imports: $ion_symbol_table` append, null/placeholder slots,
+/// IVM resets, and O(1) HashDoS-resistant interning via `std.SecureMap`.
+namespace ion
+
+/// Exact Ion 1.0 System Symbol Table IDs (`$0`..`$9`).
+pub const SID_UNKNOWN: u32 = 0u32
+pub const SID_ION: u32 = 1u32
+pub const SID_ION_1_0: u32 = 2u32
+pub const SID_ION_SYMBOL_TABLE: u32 = 3u32
+pub const SID_NAME: u32 = 4u32
+pub const SID_VERSION: u32 = 5u32
+pub const SID_IMPORTS: u32 = 6u32
+pub const SID_SYMBOLS: u32 = 7u32
+pub const SID_MAX_ID: u32 = 8u32
+pub const SID_ION_SHARED_SYMBOL_TABLE: u32 = 9u32
+
+/// Number of system slots including `$0` (`$0..=$9`). First local symbol has SID `10`.
+pub const SYSTEM_SYMBOL_COUNT: u64 = 10u64
+
+/// Binary-layer Ion 1.0 Symbol ID wrapper.
+@derive(Copy, Eq, Ord, Show)
+pub struct SymbolId {
+    pub id: u32,
+}
+
+/// Construct a `SymbolId`.
+@inline
+pub fn SymbolId.new(id: u32) -> SymbolId {
+    SymbolId { id }
+}
+
+/// Deterministic SipHash-1-3 key for pure (`caps: []`) `std.SecureMap` interning.
+priv const DEFAULT_SYMTAB_SIP_KEY: [u8; 16] = [
+    0x49u8, 0x6Fu8, 0x6Eu8, 0x31u8, 0x2Eu8, 0x30u8, 0x53u8, 0x79u8,
+    0x6Du8, 0x54u8, 0x61u8, 0x62u8, 0x4Bu8, 0x65u8, 0x79u8, 0x21u8,
+]
+
+/// Look up the system symbol text for SID `1..=9`, or `.None` otherwise.
+pub fn system_text_for(sid: u32) -> Option<str> {
+    match sid {
+        1u32 => .Some(r"$ion"),
+        2u32 => .Some(r"$ion_1_0"),
+        3u32 => .Some(r"$ion_symbol_table"),
+        4u32 => .Some("name"),
+        5u32 => .Some("version"),
+        6u32 => .Some("imports"),
+        7u32 => .Some("symbols"),
+        8u32 => .Some("max_id"),
+        9u32 => .Some(r"$ion_shared_symbol_table"),
+        _ => .None,
+    }
+}
+
+/// Look up the Ion 1.0 system SID (`1..=9`) for `text`, or `.None` if not a system symbol.
+pub fn system_sid_for(text: str) -> Option<u32> {
+    if text == r"$ion" { return .Some(SID_ION) }
+    if text == r"$ion_1_0" { return .Some(SID_ION_1_0) }
+    if text == r"$ion_symbol_table" { return .Some(SID_ION_SYMBOL_TABLE) }
+    if text == "name" { return .Some(SID_NAME) }
+    if text == "version" { return .Some(SID_VERSION) }
+    if text == "imports" { return .Some(SID_IMPORTS) }
+    if text == "symbols" { return .Some(SID_SYMBOLS) }
+    if text == "max_id" { return .Some(SID_MAX_ID) }
+    if text == r"$ion_shared_symbol_table" { return .Some(SID_ION_SHARED_SYMBOL_TABLE) }
+    .None
+}
+
+/// Active Ion 1.0 Symbol Table mapping `SymbolId <-> text` with O(1) interning.
+pub struct SymbolTable {
+    priv by_id: Vec<Option<str>>,
+    priv by_text: std.SecureMap<str, u32>,
+    priv sip_key: std.crypto.SipKey,
+}
+
+/// Populate `by_id` and `by_text` with `$0` (unknown) and Ion 1.0 system symbols `$1..=$9`.
+priv fn init_system_symbols(mut by_id: Vec<Option<str>>, mut by_text: std.SecureMap<str, u32>) {
+    by_id.clear()
+    by_text.clear()
+    by_id.push(.None) // $0
+    let sys: [str; 9] = [
+        r"$ion",
+        r"$ion_1_0",
+        r"$ion_symbol_table",
+        "name",
+        "version",
+        "imports",
+        "symbols",
+        "max_id",
+        r"$ion_shared_symbol_table",
+    ]
+    for i in 0u64..9u64 {
+        let s: str = sys[i]
+        let sid: u32 = (i + 1u64).to_u32()
+        by_id.push(.Some(s.clone()))
+        by_text.insert(s.clone(), sid)
+    }
+}
+
+/// Create a fresh Ion 1.0 `SymbolTable` pre-populated with system symbols `$1..=$9`.
+pub fn SymbolTable.new() -> SymbolTable {
+    SymbolTable.with_sip_key(std.crypto.SipKey.from_bytes(DEFAULT_SYMTAB_SIP_KEY))
+}
+
+/// Create a fresh Ion 1.0 `SymbolTable` using a caller-supplied `std.crypto.SipKey`.
+pub fn SymbolTable.with_sip_key(key: std.crypto.SipKey) -> SymbolTable {
+    let by_id: Vec<Option<str>> = Vec.with_capacity<Option<str>>(32u64)
+    let by_text: std.SecureMap<str, u32> = std.SecureMap.with_key_and_capacity<str, u32>(key, 32u64)
+    init_system_symbols(mut by_id, mut by_text)
+    SymbolTable { by_id: move by_id, by_text: move by_text, sip_key: key }
+}
+
+/// Reset the symbol table back to the Ion 1.0 system symbols (`$0..=$9`), e.g. on an IVM.
+pub fn SymbolTable.reset(mut st: SymbolTable) {
+    init_system_symbols(mut st.by_id, mut st.by_text)
+}
+
+/// Total number of slots in the symbol table (including `$0` and `$1..=$9`).
+@inline
+pub fn SymbolTable.len(st: SymbolTable) -> u64 {
+    st.by_id.len()
+}
+
+/// Highest valid SID (`len() - 1`).
+@inline
+pub fn SymbolTable.max_id(st: SymbolTable) -> u32 {
+    (st.by_id.len() - 1u64).to_u32()
+}
+
+/// Number of local symbols defined beyond the 10 system slots (`$10..`).
+@inline
+pub fn SymbolTable.local_count(st: SymbolTable) -> u64 {
+    if st.by_id.len() > SYSTEM_SYMBOL_COUNT {
+        st.by_id.len() - SYSTEM_SYMBOL_COUNT
+    } else {
+        0u64
+    }
+}
+
+/// True iff `sid` is within the symbol table's defined range (`0..=max_id()`).
+@inline
+pub fn SymbolTable.is_valid_sid(st: SymbolTable, sid: u32) -> bool {
+    sid.to_u64() < st.by_id.len()
+}
+
+/// Look up the known text for `sid`, returning `.None` if out-of-range or unknown-text (`$0` / null slot).
+pub fn SymbolTable.text_for(st: SymbolTable, sid: u32) -> Option<str> {
+    let idx: u64 = sid.to_u64()
+    if idx >= st.by_id.len() {
+        return .None
+    }
+    match st.by_id[idx] {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+}
+
+/// Resolve `sid` to its known symbol text, failing `UnknownSymbolId` if out-of-range or unknown-text.
+pub fn SymbolTable.resolve(st: SymbolTable, sid: u32, offset: u64) -> str fails { Error } {
+    let idx: u64 = sid.to_u64()
+    if idx >= st.by_id.len() {
+        fail ion_err(.UnknownSymbolId, offset, "symbol ID exceeds active symbol table max_id")
+    }
+    match st.by_id[idx] {
+        .Some(s) => s.clone(),
+        .None => fail ion_err(.UnknownSymbolId, offset, r"symbol ID maps to unknown text ($0 or null slot)"),
+    }
+}
+
+/// Look up the lowest SID for `text`, or `.None` if not present.
+@inline
+pub fn SymbolTable.sid_for(st: SymbolTable, text: str) -> Option<u32> {
+    st.by_text.get_cloned_str(text)
+}
+
+/// Intern `text`, returning its existing lowest SID or allocating and returning a new SID.
+pub fn SymbolTable.intern(mut st: SymbolTable, text: str) -> u32 {
+    if st.by_text.get_cloned_str(text) is .Some(existing) {
+        return existing
+    }
+    let sid: u32 = st.by_id.len().to_u32()
+    st.by_id.push(.Some(text.clone()))
+    st.by_text.insert(text.clone(), sid)
+    sid
+}
+
+/// Append a symbol slot during LST ingestion. Always allocates a new SID; if `text` already exists,
+/// the lowest SID remains mapped in `by_text` per Ion 1.0 spec.
+pub fn SymbolTable.add_symbol(mut st: SymbolTable, text: str) -> u32 {
+    let sid: u32 = st.by_id.len().to_u32()
+    st.by_id.push(.Some(text.clone()))
+    if !st.by_text.contains_str(text) {
+        st.by_text.insert(text.clone(), sid)
+    }
+    sid
+}
+
+/// Append an unknown-text placeholder slot (used for null/non-string entries in `symbols: [...]`).
+pub fn SymbolTable.add_placeholder(mut st: SymbolTable) -> u32 {
+    let sid: u32 = st.by_id.len().to_u32()
+    st.by_id.push(.None)
+    sid
+}
+
+/// Return a snapshot of all local symbols (SIDs `10..len()`).
+pub fn SymbolTable.local_symbols(st: SymbolTable) -> Vec<Option<str>> {
+    let count: u64 = st.local_count()
+    let out: Vec<Option<str>> = Vec.with_capacity<Option<str>>(count)
+    for i in SYSTEM_SYMBOL_COUNT..st.by_id.len() {
+        out.push(st.by_id[i].clone())
+    }
+    out
+}
+
+/// Apply a decoded Ion 1.0 Local Symbol Table struct (`$ion_symbol_table::{ ... }`) to `st`.
+///
+/// Supports:
+/// - New local symbol tables (resets local symbols to system table, then appends `symbols`).
+/// - Append local symbol tables (`imports: $ion_symbol_table` keeps existing local symbols).
+/// - Shared symbol table import stubs (`imports: [{ name: "...", max_id: N }]` reserves `N` placeholder slots
+///   when `name != "$ion"`).
+/// - Null/non-string entries in `symbols` reserve placeholder SIDs per Ion 1.0 spec.
+/// - Duplicate `imports` or `symbols` fields are rejected with `InvalidSymbolTable`.
+pub fn SymbolTable.apply_lst_struct(
+    mut st: SymbolTable,
+    fields: [(str, Element)],
+    offset: u64,
+    max_symbols: u64,
+) fails { Error } {
+    let imports_idx: Option<u64> = .None
+    let symbols_idx: Option<u64> = .None
+    for i in 0u64..fields.len() {
+        let name: str = fields[i].0
+        if name == "imports" {
+            if imports_idx is .Some(_) {
+                fail ion_err(.InvalidSymbolTable, offset, "local symbol table has duplicate 'imports' field")
+            }
+            imports_idx = .Some(i)
+        } else if name == "symbols" {
+            if symbols_idx is .Some(_) {
+                fail ion_err(.InvalidSymbolTable, offset, "local symbol table has duplicate 'symbols' field")
+            }
+            symbols_idx = .Some(i)
+        }
+    }
+
+    let is_append: bool = false
+    let placeholder_import_count: u64 = 0u64
+    if imports_idx is .Some(ii) {
+        match fields[ii].1.value {
+            .Symbol(sym) => {
+                if sym == r"$ion_symbol_table" {
+                    is_append = true
+                }
+            },
+            .List(import_items) => {
+                for item in import_items {
+                    match item.value {
+                        .Struct(imp_fields) => {
+                            let imp_name: Option<str> = .None
+                            let imp_max_id: Option<i64> = .None
+                            for fp in imp_fields {
+                                if fp.0 == "name" {
+                                    if fp.1.value is .String(s) {
+                                        if !s.is_empty() {
+                                            imp_name = .Some(s.clone())
+                                        }
+                                    }
+                                } else if fp.0 == "max_id" {
+                                    if fp.1.value is .Int(n) {
+                                        imp_max_id = n.to_i64()
+                                    }
+                                }
+                            }
+                            if imp_name is .Some(name_s) {
+                                if name_s != r"$ion" {
+                                    match imp_max_id {
+                                        .Some(mid) if mid >= 0i64 => {
+                                            let add_n: u64 = mid.to_u64()
+                                            if add_n > max_symbols || placeholder_import_count + add_n > max_symbols {
+                                                fail ion_err(.AllocationLimitExceeded, offset, "shared symbol table import max_id exceeds limit")
+                                            }
+                                            placeholder_import_count += add_n
+                                        },
+                                        _ => {
+                                            fail ion_err(.InvalidSymbolTable, offset, "unknown shared symbol table import without valid non-negative max_id")
+                                        },
+                                    }
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+
+    // Snapshot new symbols BEFORE mutating/resetting `st` so self-referential symbols stay valid.
+    let new_syms: Vec<Option<str>> = Vec.new<Option<str>>()
+    if symbols_idx is .Some(si) {
+        match fields[si].1.value {
+            .List(sym_items) => {
+                if sym_items.len() > max_symbols {
+                    fail ion_err(.AllocationLimitExceeded, offset, "local symbol table 'symbols' list exceeds limit")
+                }
+                for item in sym_items {
+                    match item.value {
+                        .String(s) => new_syms.push(.Some(s.clone())),
+                        _ => new_syms.push(.None),
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+
+    if !is_append {
+        st.reset()
+        for _ in 0u64..placeholder_import_count {
+            let _ = st.add_placeholder()
+        }
+    }
+    if st.by_id.len() + new_syms.len() > max_symbols + SYSTEM_SYMBOL_COUNT {
+        fail ion_err(.AllocationLimitExceeded, offset, "symbol table size exceeds limit")
+    }
+    for entry in move new_syms {
+        match move entry {
+            .Some(s) => { let _ = st.add_symbol(s) },
+            .None => { let _ = st.add_placeholder() },
+        }
+    }
+}

@@ -1,0 +1,444 @@
+/// Comprehensive unit & specification conformance tests for the Ion 1.0 data model,
+/// exact Decimal & Timestamp semantics, Ion structural equality, Text Reader/Writer,
+/// Symbol Tables, and RFC 8259 JSON downconversion.
+namespace ion
+
+// ---------------------------------------------------------------------------
+// 1. All 13 Ion types + all 13 typed nulls
+// ---------------------------------------------------------------------------
+
+test "all 13 typed nulls parse, format, and ion_eq" {
+    let text: str = "null null.null null.bool null.int null.float null.decimal null.timestamp null.string null.symbol null.blob null.clob null.struct null.list null.sexp"
+    let elems: Vec<Element> = read_text(text)?
+    assert elems.len() == 14u64
+    assert elems[0u64] == Element.null(.Null)
+    assert elems[1u64] == Element.null(.Null)
+    assert Element.ion_eq(elems[0u64], elems[1u64])
+    assert elems[2u64] == Element.null(.Bool)
+    assert elems[3u64] == Element.null(.Int)
+    assert elems[4u64] == Element.null(.Float)
+    assert elems[5u64] == Element.null(.Decimal)
+    assert elems[6u64] == Element.null(.Timestamp)
+    assert elems[7u64] == Element.null(.String)
+    assert elems[8u64] == Element.null(.Symbol)
+    assert elems[9u64] == Element.null(.Blob)
+    assert elems[10u64] == Element.null(.Clob)
+    assert elems[11u64] == Element.null(.Struct)
+    assert elems[12u64] == Element.null(.List)
+    assert elems[13u64] == Element.null(.SExp)
+
+    // Typed nulls of different types are NEVER ion_eq.
+    assert !Element.ion_eq(elems[0u64], elems[2u64])
+    assert !Element.ion_eq(elems[3u64], elems[4u64])
+    assert !Element.ion_eq(elems[7u64], elems[8u64])
+    assert !Element.ion_eq(elems[9u64], elems[10u64])
+    assert !Element.ion_eq(elems[11u64], elems[12u64])
+    assert !Element.ion_eq(elems[12u64], elems[13u64])
+
+    // Text roundtrip preserves every typed null.
+    let written: str = write_text(elems.view_of())
+    let reparsed: Vec<Element> = read_text(written)?
+    assert ion_eq_stream(elems.view_of(), reparsed.view_of())
+}
+
+test "booleans and keywords vs identifiers" {
+    let elems: Vec<Element> = read_text("true false True False nulls anull true_ false1 nan_x")?
+    assert elems.len() == 9u64
+    assert elems[0u64] == Element.bool(true)
+    assert elems[1u64] == Element.bool(false)
+    assert elems[2u64] == Element.symbol("True")
+    assert elems[3u64] == Element.symbol("False")
+    assert elems[4u64] == Element.symbol("nulls")
+    assert elems[5u64] == Element.symbol("anull")
+    assert elems[6u64] == Element.symbol("true_")
+    assert elems[7u64] == Element.symbol("false1")
+    assert elems[8u64] == Element.symbol("nan_x")
+}
+
+// ---------------------------------------------------------------------------
+// 2. Integers (i64, BigInt, dec/hex/bin, underscores, -0)
+// ---------------------------------------------------------------------------
+
+test "integers decimal hex binary underscores and bigint" {
+    let text: str = "0 -0 42 -42 1_000_000 0xFF 0xdead_beef -0X10 0b1010_0101 -0B1111 9223372036854775807 -9223372036854775808 18446744073709551615 18446744073709551616 170141183460469231731687303715884105727 -170141183460469231731687303715884105728 -340282366920938463463374607431768211456"
+    let elems: Vec<Element> = read_text(text)?
+    assert elems.len() == 17u64
+    assert elems[0u64] == Element.int(0i64)
+    // In Ion 1.0, `-0` int equals `0` int.
+    assert elems[1u64] == Element.int(0i64)
+    assert elems[2u64] == Element.int(42i64)
+    assert elems[3u64] == Element.int(-42i64)
+    assert elems[4u64] == Element.int(1_000_000i64)
+    assert elems[5u64] == Element.int(255i64)
+    assert elems[6u64] == Element.int(0xDEAD_BEEFi64)
+    assert elems[7u64] == Element.int(-16i64)
+    assert elems[8u64] == Element.int(165i64)
+    assert elems[9u64] == Element.int(-15i64)
+    assert elems[10u64] == Element.int(std.i64.MAX)
+    assert elems[11u64] == Element.int(std.i64.MIN)
+    assert elems[12u64].to_text() == "18446744073709551615"
+    assert elems[13u64].to_text() == "18446744073709551616"
+    assert elems[14u64].to_text() == "170141183460469231731687303715884105727"
+    assert elems[15u64].to_text() == "-170141183460469231731687303715884105728"
+    assert elems[16u64].to_text() == "-340282366920938463463374607431768211456"
+
+    let reparsed: Vec<Element> = read_text(write_text(elems.view_of()))?
+    assert ion_eq_stream(elems.view_of(), reparsed.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 3. Floats (nan, +inf, -inf, -0e0, 0e0, scientific notation)
+// ---------------------------------------------------------------------------
+
+test "floats special values and ion_eq" {
+    let elems: Vec<Element> = read_text("0e0 -0e0 1.5e0 -4e2 +inf -inf nan 1_000.25E-3")?
+    assert elems.len() == 8u64
+    // +0e0 != -0e0 under Ion equivalence!
+    assert !Element.ion_eq(elems[0u64], elems[1u64])
+    assert elems[0u64].to_text() == "0e0"
+    assert elems[1u64].to_text() == "-0e0"
+    assert elems[2u64].as_f64() == .Some(1.5)
+    assert elems[3u64].as_f64() == .Some(-400.0)
+    assert elems[4u64].to_text() == "+inf"
+    assert elems[5u64].to_text() == "-inf"
+    assert elems[6u64].to_text() == "nan"
+    // nan IS ion_eq to nan!
+    assert Element.ion_eq(elems[6u64], Element.float(std.f64.NAN))
+    assert !Element.ion_eq(elems[4u64], elems[5u64])
+    assert elems[7u64].as_f64() == .Some(1.00025)
+
+    let reparsed: Vec<Element> = read_text(write_text(elems.view_of()))?
+    assert ion_eq_stream(elems.view_of(), reparsed.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 4. Decimals (precision, scale, -0d0, big coefficients, extreme exponents)
+// ---------------------------------------------------------------------------
+
+test "decimals preserve sign scale precision and negative zero" {
+    let elems: Vec<Element> = read_text("0. 0d0 -0. -0d0 0.0 -0.0 0.00 1.0 1.00 1.23 1d-2 1_234.5_6d+2 -0.00000005 123456789012345678901234567890.01")?
+    assert elems.len() == 14u64
+    // 0. == 0d0
+    assert Element.ion_eq(elems[0u64], elems[1u64])
+    // -0. == -0d0
+    assert Element.ion_eq(elems[2u64], elems[3u64])
+    // 0d0 != -0d0, 0d0 != 0.0, 0.0 != -0.0, 0.0 != 0.00, 1.0 != 1.00
+    assert !Element.ion_eq(elems[0u64], elems[2u64])
+    assert !Element.ion_eq(elems[0u64], elems[4u64])
+    assert !Element.ion_eq(elems[4u64], elems[5u64])
+    assert !Element.ion_eq(elems[4u64], elems[6u64])
+    assert !Element.ion_eq(elems[7u64], elems[8u64])
+
+    // Mathematical numeric_eq ignores sign of zero and trailing zeros.
+    let .Some(d0) = elems[0u64].as_decimal() else { assert false; return }
+    let .Some(dn0) = elems[2u64].as_decimal() else { assert false; return }
+    let .Some(d00) = elems[6u64].as_decimal() else { assert false; return }
+    let .Some(d10) = elems[7u64].as_decimal() else { assert false; return }
+    let .Some(d100) = elems[8u64].as_decimal() else { assert false; return }
+    assert Decimal.numeric_eq(d0, dn0)
+    assert Decimal.numeric_eq(d0, d00)
+    assert Decimal.numeric_eq(d10, d100)
+    assert Decimal.ion_cmp(dn0, d0) is .Less
+    assert Decimal.ion_cmp(d10, d100) is .Less
+
+    // 1d-2 == 0.01
+    let .Some(d_cent) = elems[10u64].as_decimal() else { assert false; return }
+    assert d_cent == Decimal.from_i64(1i64, -2i64)
+    assert d_cent.to_str() == "0.01"
+
+    // Text roundtrip preserves exact Ion equivalence for all 14 decimals.
+    let reparsed: Vec<Element> = read_text(write_text(elems.view_of()))?
+    assert ion_eq_stream(elems.view_of(), reparsed.view_of())
+}
+
+test "decimals with extreme i64 exponents roundtrip cleanly" {
+    let d_max: Decimal = Decimal.from_i64(123i64, std.i64.MAX)
+    let d_min_single: Decimal = Decimal.from_i64(5i64, std.i64.MIN)
+    let d_min_multi: Decimal = Decimal.from_i64(-42i64, std.i64.MIN)
+    let d_neg_zero_min: Decimal = Decimal.negative_zero(std.i64.MIN)
+    let elems: Vec<Element> = [
+        Element.decimal(d_max.clone()),
+        Element.decimal(d_min_single.clone()),
+        Element.decimal(d_min_multi.clone()),
+        Element.decimal(d_neg_zero_min.clone()),
+    ]
+    let text: str = write_text(elems.view_of())
+    let back: Vec<Element> = read_text(text)?
+    assert ion_eq_stream(elems.view_of(), back.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 5. Timestamps (all 5 precisions, offsets, fractional precision, leap years)
+// ---------------------------------------------------------------------------
+
+test "timestamps all precisions offsets and fractional digits" {
+    let text: str = "2024T 2024-01T 2024-01-15T 2024-01-15 2024-02-29T 2024-01-15T10:30Z 2024-01-15T10:30+00:00 2024-01-15T10:30-00:00 2024-01-15T10:30:00Z 2024-01-15T10:30:00.0Z 2024-01-15T10:30:00.00Z 2024-01-15T10:30:00.123-03:00 2024-01-15T13:30:00.123Z 2024-01-15T10:30:00.0000000000000000000012345+05:30"
+    let elems: Vec<Element> = read_text(text)?
+    assert elems.len() == 14u64
+    // 2024-01-15T == 2024-01-15
+    assert Element.ion_eq(elems[2u64], elems[3u64])
+    // Z == +00:00
+    assert Element.ion_eq(elems[5u64], elems[6u64])
+    // Z != -00:00 (known 0 vs unknown offset!)
+    assert !Element.ion_eq(elems[5u64], elems[7u64])
+    // 10:30:00Z != 10:30:00.0Z != 10:30:00.00Z (fractional precision preserved!)
+    assert !Element.ion_eq(elems[8u64], elems[9u64])
+    assert !Element.ion_eq(elems[9u64], elems[10u64])
+    // 10:30:00.123-03:00 vs 13:30:00.123Z: same instant, NOT ion_eq!
+    assert !Element.ion_eq(elems[11u64], elems[12u64])
+    let .Some(t1) = elems[11u64].as_timestamp() else { assert false; return }
+    let .Some(t2) = elems[12u64].as_timestamp() else { assert false; return }
+    assert Timestamp.instant_eq(t1, t2)
+    // 25-digit fractional seconds preserved losslessly!
+    let .Some(t_hi) = elems[13u64].as_timestamp() else { assert false; return }
+    assert t_hi.frac_digits == 25u32
+    assert t_hi.to_str() == "2024-01-15T10:30:00.0000000000000000000012345+05:30"
+
+    let reparsed: Vec<Element> = read_text(write_text(elems.view_of()))?
+    assert ion_eq_stream(elems.view_of(), reparsed.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 6. Strings, Long Strings, Escapes, Blobs, Clobs
+// ---------------------------------------------------------------------------
+
+test "strings escapes surrogate pairs and concatenated long strings" {
+    let s1: Element = read_one_text("\"hello\\n\\t\\r\\0\\a\\b\\v\\f\\?\\/\\\\\\\"\\'\\x41\\x80\\u00e9\\uD83D\\uDE00\\U0001F680\"")?
+    let .Some(val1) = s1.as_str() else { assert false; return }
+    assert val1.starts_with("hello\n\t\r")
+    assert val1.contains("A")
+    assert val1.contains("\u{0080}")
+    assert val1.contains("é")
+    assert val1.contains("😀")
+    assert val1.contains("🚀")
+    assert read_one_text(s1.to_text())? == s1
+
+    // Escaped newline continuation inside short and long strings.
+    let s2: Element = read_one_text("\"line1\\\nline2\\\r\nline3\"")?
+    assert s2 == Element.string("line1line2line3")
+
+    // Adjacent long strings separated by whitespace and comments concatenate!
+    let s3: Element = read_one_text("'''hello ''' // inline comment\n /* block */ '''world'''")?
+    assert s3 == Element.string("hello world")
+
+    // Long string normalizes CRLF and CR to LF.
+    let s4: Element = read_one_text("'''a\r\nb\rc'''")?
+    assert s4 == Element.string("a\nb\nc")
+}
+
+test "blobs and clobs short and long forms" {
+    let elems: Vec<Element> = read_text("{{}} {{ aGVs \n bG8= }} {{\"hello\\x00\\xff\\n\"}} {{'''ab\r\n''' '''cd\\x7f'''}}")?
+    assert elems.len() == 4u64
+    assert elems[0u64] == Element.blob(Vec.new<u8>())
+    assert elems[1u64] == Element.blob([104u8, 101u8, 108u8, 108u8, 111u8]) // "hello"
+    assert elems[1u64].to_text() == "{{aGVsbG8=}}"
+    assert elems[2u64] == Element.clob([104u8, 101u8, 108u8, 108u8, 111u8, 0u8, 255u8, 10u8])
+    assert elems[2u64].to_text() == "{{\"hello\\0\\xff\\n\"}}"
+    assert elems[3u64] == Element.clob([97u8, 98u8, 10u8, 99u8, 100u8, 127u8])
+
+    let reparsed: Vec<Element> = read_text(write_text(elems.view_of()))?
+    assert ion_eq_stream(elems.view_of(), reparsed.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 7. Symbols, Annotations, Structs, Lists, S-Expressions
+// ---------------------------------------------------------------------------
+
+test "symbol quoting rules match amazon-ion/ion-rust" {
+    assert is_unquoted_symbol_text("foo")
+    assert is_unquoted_symbol_text("_foo")
+    assert is_unquoted_symbol_text(r"$foo")
+    assert is_unquoted_symbol_text("foo_12")
+    assert is_unquoted_symbol_text(r"$ion")
+    assert is_unquoted_symbol_text(r"$ion_symbol_table")
+    assert is_unquoted_symbol_text(r"$ion_")
+    assert is_unquoted_symbol_text(r"$ion_1")
+    assert is_unquoted_symbol_text(r"$ion_1_0x")
+    assert is_unquoted_symbol_text(r"$ion_1_0_0")
+    assert is_unquoted_symbol_text(r"$")
+    assert is_unquoted_symbol_text(r"$1a")
+    assert is_unquoted_symbol_text(r"$1_0")
+    assert is_unquoted_symbol_text(r"$1$2")
+    assert is_unquoted_symbol_text("nulls")
+    assert is_unquoted_symbol_text("True")
+
+    assert !is_unquoted_symbol_text("")
+    assert !is_unquoted_symbol_text("true")
+    assert !is_unquoted_symbol_text("false")
+    assert !is_unquoted_symbol_text("null")
+    assert !is_unquoted_symbol_text("nan")
+    assert !is_unquoted_symbol_text(r"$0")
+    assert !is_unquoted_symbol_text(r"$12")
+    assert !is_unquoted_symbol_text(r"$ion_1_0")
+    assert !is_unquoted_symbol_text(r"$ion_12_34")
+    assert !is_unquoted_symbol_text("1abc")
+    assert !is_unquoted_symbol_text("a b")
+    assert !is_unquoted_symbol_text("a-b")
+    assert !is_unquoted_symbol_text("é")
+}
+
+test "annotations order quoting and nesting" {
+    let elems: Vec<Element> = read_text("a::b::42 b::a::42 'null'::'true'::'$10'::/*c*/'x' a :: b :: [c::1, d::e::null.int]")?
+    assert elems.len() == 4u64
+    assert elems[0u64].annotations.len() == 2u64
+    assert elems[0u64].annotations[0u64] == "a"
+    assert elems[0u64].annotations[1u64] == "b"
+    assert elems[0u64].as_i64() == .Some(42i64)
+    // Annotation order is significant!
+    assert !Element.ion_eq(elems[0u64], elems[1u64])
+    assert elems[2u64].annotations.len() == 3u64
+    assert elems[2u64].annotations[0u64] == "null"
+    assert elems[2u64].annotations[1u64] == "true"
+    assert elems[2u64].annotations[2u64] == r"$10"
+    assert elems[2u64].as_symbol() == .Some("x")
+    assert read_text(write_text(elems.view_of()))? == elems
+}
+
+test "structs preserve order duplicates and multiset ion_eq" {
+    let s1: Element = read_one_text("{a: 1, b: 2, a: 3, \"quoted\": true, '''long''' '''key''': 4, 'k 5': 5,}")?
+    let s2: Element = read_one_text("{a: 3, 'k 5': 5, longkey: 4, b: 2, a: 1, quoted: true}")?
+    let s3: Element = read_one_text("{a: 1, b: 2, a: 1, quoted: true, longkey: 4, 'k 5': 5}")?
+    assert Element.ion_eq(s1, s2)
+    assert !Element.ion_eq(s1, s3)
+    assert s1.get_field("a") == .Some(Element.int(1i64))
+    let all_a: Vec<Element> = s1.get_fields("a")
+    assert all_a.len() == 2u64
+    assert all_a[0u64] == Element.int(1i64)
+    assert all_a[1u64] == Element.int(3i64)
+
+    // Large struct (> 16 fields) triggers O(N log N) sorted multiset equality path.
+    let f1: Vec<(str, Element)> = Vec.new<(str, Element)>()
+    let f2: Vec<(str, Element)> = Vec.new<(str, Element)>()
+    for i in 0u64..24u64 {
+        let k: str = "k_$i"
+        f1.push((k.clone(), Element.int(i.to_i64())))
+    }
+    let j: u64 = 24u64
+    while j > 0u64 {
+        j -= 1u64
+        let k: str = "k_$j"
+        f2.push((k.clone(), Element.int(j.to_i64())))
+    }
+    assert Element.ion_eq(Element.struct_val(move f1), Element.struct_val(move f2))
+}
+
+test "sexpressions operators comments and delimiters" {
+    let e: Element = read_one_text("(+ 1 2 -3 +inf -inf a+b x::y (/*c*/++ -- -> != <= >=) +/*mid*/- '' '''hi''' '''!''')")?
+    match e.value {
+        .SExp(items) => {
+            assert items.len() == 15u64
+            assert items[0u64] == Element.symbol("+")
+            assert items[1u64] == Element.int(1i64)
+            assert items[2u64] == Element.int(2i64)
+            assert items[3u64] == Element.int(-3i64)
+            assert items[4u64] == Element.float(std.f64.INFINITY)
+            assert items[5u64] == Element.float(std.f64.NEG_INFINITY)
+            assert items[6u64] == Element.symbol("a")
+            assert items[7u64] == Element.symbol("+")
+            assert items[8u64] == Element.symbol("b")
+            assert items[9u64].annotations.len() == 1u64
+            assert items[9u64].annotations[0u64] == "x"
+            assert items[9u64].as_symbol() == .Some("y")
+            assert items[11u64] == Element.symbol("+")
+            assert items[12u64] == Element.symbol("-")
+            assert items[13u64] == Element.symbol("")
+            assert items[14u64] == Element.string("hi!")
+        },
+        _ => assert false,
+    }
+    let back: Element = read_one_text(e.to_text())?
+    assert Element.ion_eq(e, back)
+}
+
+// ---------------------------------------------------------------------------
+// 8. Local Symbol Tables (replace, append, null slots, IVM reset, $ion_1_0 no-op)
+// ---------------------------------------------------------------------------
+
+test "text local symbol tables replace append null slots and ivm reset" {
+    let doc: str = r#"
+        $ion_1_0
+        $ion_symbol_table::{ symbols: [null, 123, "alpha", "beta"] }
+        $12
+        $13
+        $ion_symbol_table::{ imports: $ion_symbol_table, symbols: ["gamma"] }
+        $12::$14
+        $ion_symbol_table::{ symbols: ["delta"] }
+        {$10: $4}
+        $ion_1_0
+        '$ion_1_0'
+        $2
+        a::'$ion_1_0'
+        ['$ion_1_0']
+    "#
+    let elems: Vec<Element> = read_text(doc)?
+    assert elems.len() == 6u64
+    // Slot 10 = null, slot 11 = 123 (placeholder), slot 12 = "alpha", slot 13 = "beta"
+    assert elems[0u64] == Element.symbol("alpha")
+    assert elems[1u64] == Element.symbol("beta")
+    // Append keeps slot 12 = "alpha" and adds slot 14 = "gamma"
+    assert elems[2u64] == Element.annotated(["alpha"], .Symbol("gamma"))
+    // Replacement resets local table so slot 10 = "delta"; $4 = system symbol "name"
+    assert elems[3u64] == Element.struct_val([("delta", Element.symbol("name"))])
+    // Unannotated `'$ion_1_0'` and `$2` are skipped; annotated and nested are preserved!
+    assert elems[4u64] == Element.annotated(["a"], .Symbol(r"$ion_1_0"))
+    assert elems[5u64] == Element.list([Element.symbol(r"$ion_1_0")])
+}
+
+test "utf8 bom at start of text stream" {
+    let bytes: Vec<u8> = [0xEFu8, 0xBBu8, 0xBFu8, '{', 'a', ':', '1', '}']
+    let elems: Vec<Element> = read_all(bytes.view_of())?
+    assert elems.len() == 1u64
+    assert elems[0u64] == Element.struct_val([("a", Element.int(1i64))])
+}
+
+// ---------------------------------------------------------------------------
+// 9. Pretty Text Writer & JSON Downconversion
+// ---------------------------------------------------------------------------
+
+test "pretty text formatting roundtrips cleanly" {
+    let elems: Vec<Element> = read_text("rec::{id: 1, tags: [a, 'b c'], nested: {ok: true, empty: [], obj: {}}}")?
+    let pretty: str = write_text_pretty(elems.view_of())
+    assert pretty.contains("\n  id: 1,\n")
+    assert pretty.contains("    ok: true,\n")
+    let reparsed: Vec<Element> = read_text(pretty)?
+    assert ion_eq_stream(elems.view_of(), reparsed.view_of())
+}
+
+test "ion to json downconversion covers all 13 types" {
+    let elem: Element = read_one_text(r#"
+        tag::{
+            n: null.int,
+            b: true,
+            i: -42,
+            f_ok: 1.5e0,
+            f_nan: nan,
+            f_pinf: +inf,
+            f_ninf: -inf,
+            d_int: 12.,
+            d_frac: 3.14,
+            d_exp: 5d3,
+            ts: 2024-01-15T10:30:00Z,
+            s: "hi\n\"you\"",
+            sym: my_sym,
+            blob: {{aGVsbG8=}},
+            clob: {{"A\xff"}},
+            list: [1, 2],
+            sexp: (a + b)
+        }
+    "#)?
+    let j: str = to_json_element(elem)
+    assert j == "{\"n\":null,\"b\":true,\"i\":-42,\"f_ok\":1.5,\"f_nan\":null,\"f_pinf\":null,\"f_ninf\":null,\"d_int\":12,\"d_frac\":3.14,\"d_exp\":5e3,\"ts\":\"2024-01-15T10:30:00Z\",\"s\":\"hi\\n\\\"you\\\"\",\"sym\":\"my_sym\",\"blob\":\"aGVsbG8=\",\"clob\":\"A\u{00ff}\",\"list\":[1,2],\"sexp\":[\"a\",\"+\",\"b\"]}"
+
+    // Validate the emitted JSON using `std.json`!
+    let parsed_json: std.json.Value = std.json.decode<std.json.Value>(j)?
+    assert parsed_json is .Object { .. }
+
+    // Pretty JSON also parses cleanly with `std.json`.
+    let jp: str = to_json_pretty([elem])
+    let parsed_pretty: std.json.Value = std.json.decode<std.json.Value>(jp)?
+    assert parsed_pretty is .Object { .. }
+
+    // Multi-element stream becomes JSON array; empty stream becomes "[]".
+    assert to_json([]) == "[]"
+    assert to_json(read_text("1 2 3")?.view_of()) == "[1,2,3]"
+}

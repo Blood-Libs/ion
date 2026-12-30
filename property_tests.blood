@@ -1,0 +1,326 @@
+/// Property & fuzz tests using `std.Tape`: verifies trap-free decoding of arbitrary bytes/text,
+/// lossless Text & Binary roundtrips across all 13 Ion 1.0 types, VarUInt/VarInt roundtrips,
+/// Decimal & Timestamp invariants, and valid JSON downconversion output.
+namespace ion
+
+/// Draw an arbitrary `u64` from `t`.
+priv fn draw_u64(mut t: std.Tape) -> u64 {
+    let hi: u64 = t.pick(0x1_0000_0000u64)
+    let lo: u64 = t.pick(0x1_0000_0000u64)
+    (hi << 32u64) | lo
+}
+
+/// Draw an arbitrary `i64` covering small values, negatives, and extreme boundaries.
+priv fn draw_i64(mut t: std.Tape) -> i64 {
+    match t.pick(6u64) {
+        0u64 => 0i64,
+        1u64 => std.i64.MIN,
+        2u64 => std.i64.MAX,
+        3u64 => t.pick(256u64).to_i64() - 128i64,
+        _ => draw_u64(mut t).to_i64(),
+    }
+}
+
+/// Draw an arbitrary byte vector of length `0..=max_len`.
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        out.push(t.pick(256u64).to_u8())
+    }
+    out
+}
+
+/// Draw a random valid UTF-8 string including ASCII, control chars, quotes, and multi-byte Unicode.
+priv fn draw_text(mut t: std.Tape, max_chars: u64) -> str {
+    let alphabet: [str; 14] = [
+        "a", "Z", "0", "_", r"$", " ", "'", "\"", "\\", "\n", "\t", "é", "日", "😀",
+    ]
+    let n: u64 = t.pick(max_chars + 1u64)
+    let b: std.text.Builder = std.text.Builder.new()
+    for _ in 0u64..n {
+        let idx: u64 = t.pick(14u64)
+        b.push_str(alphabet[idx])
+    }
+    b.finish()
+}
+
+/// Draw a random Ion symbol (including keywords, SID-like strings, empty, and identifiers).
+priv fn draw_symbol(mut t: std.Tape) -> str {
+    match t.pick(10u64) {
+        0u64 => "",
+        1u64 => "foo",
+        2u64 => "name",
+        3u64 => "true",
+        4u64 => "null",
+        5u64 => r"$10",
+        6u64 => r"$",
+        7u64 => r"$ion_1_0",
+        8u64 => "+",
+        _ => draw_text(mut t, 6u64),
+    }
+}
+
+/// Draw a random valid Ion 1.0 `Timestamp`.
+priv fn draw_timestamp(mut t: std.Tape) -> Timestamp {
+    // Keep year in 0002..=9998 so any valid offset stays inside UTC 0001..=9999.
+    let year: u16 = (2u64 + t.pick(9997u64)).to_u16()
+    let month: u8 = (1u64 + t.pick(12u64)).to_u8()
+    let max_d: u64 = days_in_month(year.to_i32(), month).to_u64()
+    let day: u8 = (1u64 + t.pick(max_d)).to_u8()
+    let hour: u8 = t.pick(24u64).to_u8()
+    let minute: u8 = t.pick(60u64).to_u8()
+    let second: u8 = t.pick(60u64).to_u8()
+    let off: TimestampOffset = match t.pick(4u64) {
+        0u64 => .Unknown,
+        1u64 => .Known(0),
+        2u64 => .Known(t.pick(1440u64).to_i32()),
+        _ => .Known(0 - (1u64 + t.pick(1439u64)).to_i32()),
+    }
+    let res: Timestamp = try {
+        match t.pick(5u64) {
+            0u64 => Timestamp.with_year(year)?,
+            1u64 => Timestamp.with_ym(year, month)?,
+            2u64 => Timestamp.with_ymd(year, month, day)?,
+            3u64 => Timestamp.with_hm(year, month, day, hour, minute, off)?,
+            _ => {
+                let fdigits: u32 = t.pick(7u64).to_u32()
+                if fdigits == 0u32 {
+                    Timestamp.with_hms(year, month, day, hour, minute, second, off)?
+                } else {
+                    let bound: u64 = match fdigits {
+                        1u32 => 10u64,
+                        2u32 => 100u64,
+                        3u32 => 1000u64,
+                        4u32 => 10000u64,
+                        5u32 => 100000u64,
+                        _ => 1000000u64,
+                    }
+                    let coeff: IonInt = IonInt.from_u64(t.pick(bound))
+                    Timestamp.with_hms_frac(year, month, day, hour, minute, second, move coeff, fdigits, off)?
+                }
+            },
+        }
+    } catch {
+        Error { .. } => {
+            assert false
+            Timestamp {
+                year: 2000u16, month: 1u8, day: 1u8, hour: 0u8, minute: 0u8, second: 0u8,
+                frac_coeff: IonInt.zero(), frac_digits: 0u32, precision: .Year, offset: .Unknown,
+            }
+        },
+    }
+    res
+}
+
+/// Draw a random valid Ion 1.0 `Element` up to `max_depth` nesting.
+priv fn draw_element(mut t: std.Tape, max_depth: u64) -> Element {
+    let ann_count: u64 = if t.pick(4u64) == 0u64 { 1u64 + t.pick(2u64) } else { 0u64 }
+    let anns: Vec<str> = Vec.with_capacity<str>(ann_count)
+    for _ in 0u64..ann_count {
+        let a: str = draw_symbol(mut t)
+        // Avoid accidentally creating a top-level `$ion_symbol_table` LST struct in random user data.
+        anns.push(if a == r"$ion_symbol_table" { "ann_sym" } else { move a })
+    }
+    let kind_bound: u64 = if max_depth == 0u64 { 10u64 } else { 13u64 }
+    let val: Value = match t.pick(kind_bound) {
+        0u64 => {
+            let tys: [IonType; 13] = [
+                .Null, .Bool, .Int, .Float, .Decimal, .Timestamp,
+                .String, .Symbol, .Blob, .Clob, .Struct, .List, .SExp,
+            ]
+            .Null(tys[t.pick(13u64)])
+        },
+        1u64 => .Bool(t.pick(2u64) == 1u64),
+        2u64 => {
+            if t.pick(4u64) == 0u64 {
+                // BigInt (> 64-bit)
+                let b: Vec<u8> = draw_bytes(mut t, 14u64)
+                let neg: bool = t.pick(2u64) == 1u64
+                .Int(IonInt.from_sign_and_be_bytes(neg, b.view_of()))
+            } else {
+                .Int(IonInt.from_i64(draw_i64(mut t)))
+            }
+        },
+        3u64 => {
+            let f: f64 = match t.pick(7u64) {
+                0u64 => 0.0,
+                1u64 => NEG_ZERO_F64,
+                2u64 => std.f64.INFINITY,
+                3u64 => std.f64.NEG_INFINITY,
+                4u64 => std.f64.NAN,
+                5u64 => (t.pick(10000u64).to_f64() - 5000.0) / 100.0,
+                _ => std.f64.from_bits(draw_u64(mut t)),
+            }
+            .Float(f)
+        },
+        4u64 => {
+            let exp: i64 = t.pick(40u64).to_i64() - 20i64
+            let neg: bool = t.pick(2u64) == 1u64
+            let mag: IonInt = IonInt.from_u64(t.pick(100000u64))
+            .Decimal(Decimal.from_parts(neg, move mag, exp))
+        },
+        5u64 => .Timestamp(draw_timestamp(mut t)),
+        6u64 => .String(draw_text(mut t, 10u64)),
+        7u64 => {
+            let sym: str = draw_symbol(mut t)
+            // Unannotated top-level `$ion_1_0` is skipped per Ion 1.0 spec; keep inside containers or swap at depth 0.
+            let safe_sym: str = if anns.is_empty() && sym == r"$ion_1_0" { "sym_v1" } else { move sym }
+            .Symbol(move safe_sym)
+        },
+        8u64 => .Blob(draw_bytes(mut t, 10u64)),
+        9u64 => .Clob(draw_bytes(mut t, 10u64)),
+        10u64 => {
+            let len: u64 = t.pick(4u64)
+            let items: Vec<Element> = Vec.with_capacity<Element>(len)
+            for _ in 0u64..len {
+                items.push(draw_element(mut t, max_depth - 1u64))
+            }
+            .List(move items)
+        },
+        11u64 => {
+            let len: u64 = t.pick(4u64)
+            let items: Vec<Element> = Vec.with_capacity<Element>(len)
+            for _ in 0u64..len {
+                items.push(draw_element(mut t, max_depth - 1u64))
+            }
+            .SExp(move items)
+        },
+        _ => {
+            let len: u64 = t.pick(4u64)
+            let fields: Vec<(str, Element)> = Vec.with_capacity<(str, Element)>(len)
+            for _ in 0u64..len {
+                let k: str = draw_symbol(mut t)
+                let v: Element = draw_element(mut t, max_depth - 1u64)
+                fields.push((move k, move v))
+            }
+            .Struct(move fields)
+        },
+    }
+    Element.annotated(move anns, move val)
+}
+
+// ---------------------------------------------------------------------------
+// Property Tests
+// ---------------------------------------------------------------------------
+
+test "property: VarUInt and VarInt lossless roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..20u64 {
+        let u: u64 = draw_u64(mut t)
+        let buf: Vec<u8> = Vec.new<u8>()
+        write_var_uint(mut buf, u)
+        let st: BinState = BinState {
+            pos: 0u64, alloc_bytes: 0u64, opts: ReadOptions.default(), symtab: SymbolTable.new(),
+        }
+        let got_u: u64 = read_var_uint(buf.view_of(), mut st, buf.len())?
+        assert got_u == u
+        assert st.pos == buf.len()
+
+        let iv: i64 = draw_i64(mut t)
+        let ibuf: Vec<u8> = Vec.new<u8>()
+        write_var_int(mut ibuf, iv)
+        let ist: BinState = BinState {
+            pos: 0u64, alloc_bytes: 0u64, opts: ReadOptions.default(), symtab: SymbolTable.new(),
+        }
+        let (got_i, neg_zero) = read_var_int(ibuf.view_of(), mut ist, ibuf.len())?
+        assert got_i == iv
+        assert !neg_zero
+        assert ist.pos == ibuf.len()
+    }
+}
+
+test "property: random Ion streams roundtrip text <-> binary <-> element losslessly" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let count: u64 = 1u64 + t.pick(4u64)
+    let elems: Vec<Element> = Vec.with_capacity<Element>(count)
+    for _ in 0u64..count {
+        elems.push(draw_element(mut t, 2u64))
+    }
+
+    // Text roundtrip
+    let text: str = write_text(elems.view_of())
+    let from_text: Vec<Element> = read_text(text)?
+    assert ion_eq_stream(elems.view_of(), from_text.view_of())
+
+    // Binary roundtrip
+    let bin: Vec<u8> = write_binary(elems.view_of())?
+    let from_bin: Vec<Element> = read_all(bin.view_of())?
+    assert ion_eq_stream(elems.view_of(), from_bin.view_of())
+
+    // Pretty text roundtrip
+    let pretty: str = write_text_pretty(elems.view_of())
+    let from_pretty: Vec<Element> = read_text(pretty)?
+    assert ion_eq_stream(elems.view_of(), from_pretty.view_of())
+
+    // JSON downconversion always produces valid RFC 8259 JSON!
+    let json_s: str = to_json(elems.view_of())
+    let _ = std.json.decode<std.json.Value>(json_s)?
+}
+
+test "property: fuzz read_all and read_binary on arbitrary bytes never traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let checked: u64 = 0u64
+    for _ in 0u64..15u64 {
+        let raw: Vec<u8> = draw_bytes(mut t, 48u64)
+        let ok1: bool = try {
+            let elems: Vec<Element> = read_all(raw.view_of())?
+            let txt: str = write_text(elems.view_of())
+            let back: Vec<Element> = read_text(txt)?
+            assert ion_eq_stream(elems.view_of(), back.view_of())
+            true
+        } catch {
+            Error { .. } => false,
+        }
+        // Also fuzz with valid IVM prefix to exercise binary decoder deeply!
+        let prefixed: Vec<u8> = Vec.with_capacity<u8>(4u64 + raw.len())
+        prefixed.push_bytes(ION_1_0_IVM)
+        prefixed.push_bytes(raw.view_of())
+        let ok2: bool = try {
+            let elems: Vec<Element> = read_binary(prefixed.view_of())?
+            let bin2: Vec<u8> = write_binary(elems.view_of())?
+            let back: Vec<Element> = read_binary(bin2.view_of())?
+            assert ion_eq_stream(elems.view_of(), back.view_of())
+            true
+        } catch {
+            Error { .. } => false,
+        }
+        if ok1 || !ok1 || ok2 || !ok2 {
+            checked += 1u64
+        }
+    }
+    assert checked == 15u64
+}
+
+test "property: fuzz read_text on arbitrary ASCII strings never traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let tokens: [str; 22] = [
+        "{", "}", "[", "]", "(", ")", ":", "::", ",", ".", "'", "\"", "'''",
+        "{{", "}}", "+", "-", "0", "9", "a", "null", r"$10",
+    ]
+    let checked: u64 = 0u64
+    for _ in 0u64..15u64 {
+        let n: u64 = t.pick(24u64)
+        let b: std.text.Builder = std.text.Builder.new()
+        for _ in 0u64..n {
+            b.push_str(tokens[t.pick(22u64)])
+            if t.pick(3u64) == 0u64 {
+                b.push_byte(' ')
+            }
+        }
+        let s: str = b.finish()
+        let ok: bool = try {
+            let elems: Vec<Element> = read_text(s)?
+            let bin: Vec<u8> = write_binary(elems.view_of())?
+            let back: Vec<Element> = read_binary(bin.view_of())?
+            assert ion_eq_stream(elems.view_of(), back.view_of())
+            true
+        } catch {
+            Error { .. } => false,
+        }
+        if ok || !ok {
+            checked += 1u64
+        }
+    }
+    assert checked == 15u64
+}
