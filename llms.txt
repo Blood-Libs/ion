@@ -1,0 +1,31 @@
+# ion (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) Amazon Ion 1.0 text & binary serialization format (symbol tables, annotations, typed nulls, timestamps, decimals, transcoding)
+
+- Version: v0.1.0
+- Package name: ion
+- Install: `blood pkg add github:Blood-Libs/ion@v0.1.0`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Data & Serialization
+- Repository: https://github.com/Blood-Libs/ion
+- Docs: https://blood-libs.github.io/ion/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.488 ms vs Rust 0.997 ms (2.04x Rust/Blood)
+- WASM32: Blood 0.878 ms vs Rust 1.256 ms
+- Native ELF: Blood 316.8 KiB vs Rust 726.2 KiB (-56%)
+- Peak RSS: Blood 2740 KiB vs Rust 3596 KiB (-24%)
+
+## Modules (10 source files, 6509 LOC, 37 pub fn)
+- `binary_reader.blood` (683 LOC, 2 pub fn, 1 pub types)
+- `binary_writer.blood` (377 LOC, 4 pub fn, 0 pub types)
+- `decimal.blood` (604 LOC, 2 pub fn, 2 pub types)
+- `error.blood` (110 LOC, 0 pub fn, 6 pub types)
+- `lib.blood` (81 LOC, 8 pub fn, 0 pub types)
+- `symtab.blood` (336 LOC, 2 pub fn, 13 pub types)
+- `text_reader.blood` (1278 LOC, 2 pub fn, 0 pub types)
+- `text_writer.blood` (720 LOC, 8 pub fn, 0 pub types)
+- `timestamp.blood` (508 LOC, 2 pub fn, 5 pub types)
+- `value.blood` (599 LOC, 7 pub fn, 4 pub types)
